@@ -254,145 +254,249 @@ def u1c_base_record_is_available(base) -> bool:
     return u1c_file_base_path_exists(connect)
 
 
-def platform_search_roots():
-    return [
-        Path("/opt/1cv8/x86_64"),
-        Path("/opt/1cv8/i386"),
-        Path("/opt/1cv8"),
-        Path("/opt/1C/v8.3/x86_64"),
-        Path("/opt/1C/v8.3/i386"),
-        Path("/opt/1C/v8.5/x86_64"),
-        Path("/opt/1C/v8.5/i386"),
-        Path("/opt/1C"),
-    ]
+def platform_root_from_settings(settings=None):
+    settings = settings or {}
+
+    configured = str(settings.get("platform_root") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+
+    for key in ("selected_platform", "one_c_start", "one_c_common_path"):
+        raw = str(settings.get(key) or "").strip()
+        if not raw:
+            continue
+
+        candidate = Path(raw).expanduser()
+
+        if candidate.name == "1cestart" and candidate.parent.name.lower() == "common":
+            return candidate.parent.parent
+
+        if candidate.name in ("1cv8", "1cv8c", "1cv8s"):
+            version_dir = candidate.parent
+            arch_dir = version_dir.parent
+            if arch_dir.name.lower() in ("x86_64", "i386", "aarch64", "arm64"):
+                return arch_dir.parent
+
+    return Path("/opt/1cv8")
+
+
+def platform_search_roots(settings=None):
+    root = platform_root_from_settings(settings)
+    result = []
+    for candidate in (
+        root / "x86_64",
+        root / "i386",
+        root / "aarch64",
+        root / "arm64",
+        root,
+    ):
+        if candidate not in result:
+            result.append(candidate)
+    return result
+
 
 def version_key(version: str):
-    import re
-    nums = [int(x) for x in re.findall(r"\d+", version or "")]
+    nums = [int(x) for x in re.findall(r"\d+", str(version or ""))]
     return tuple(nums or [0])
 
 
+def _u1c_platform_version_name(value):
+    return bool(
+        re.match(
+            r"^\d+\.\d+(?:\.\d+){1,3}$",
+            str(value or "").strip(),
+        )
+    )
 
 
-
-def find_platforms():
+def find_platform_version_dirs(settings=None):
     found = {}
-    exe_names = ("1cv8", "1cv8c", "1cv8s", "1cestart")
 
-    def is_version_name(name: str) -> bool:
-        return bool(re.match(r"^\d+\.\d+(?:\.\d+){1,3}$", str(name or "")))
+    def add_version_dir(version_dir):
+        try:
+            version_dir = Path(version_dir)
+            version = version_dir.name
 
-    def add_version(version_dir: Path):
-        if not version_dir.is_dir():
-            return
-
-        version = version_dir.name
-        if not is_version_name(version):
-            return
-
-        # Для DESIGNER и универсального запуска предпочтительнее 1cv8.
-        for exe_name in exe_names:
-            exe = version_dir / exe_name
-            if exe.is_file():
-                found[version] = str(exe)
+            if not version_dir.is_dir():
+                return
+            if not _u1c_platform_version_name(version):
+                return
+            if not any(
+                (version_dir / name).is_file()
+                for name in ("1cv8", "1cv8c", "1cv8s")
+            ):
                 return
 
-    for root in platform_search_roots():
-        if not root.exists():
-            continue
+            found[version] = version_dir
+        except Exception:
+            return
 
-        add_version(root)
-
+    for root in platform_search_roots(settings):
         try:
+            if not root.exists() or not root.is_dir():
+                continue
+
+            add_version_dir(root)
             for child in root.iterdir():
-                add_version(child)
+                add_version_dir(child)
         except Exception:
             pass
 
-    for root in (Path("/opt/1cv8"), Path("/opt/1C")):
-        if not root.exists():
+    return dict(
+        sorted(
+            found.items(),
+            key=lambda item: version_key(item[0]),
+            reverse=True,
+        )
+    )
+
+
+def find_platforms(settings=None):
+    result = {}
+    for version, version_dir in find_platform_version_dirs(settings).items():
+        for exe_name in ("1cv8c", "1cv8", "1cv8s"):
+            exe = version_dir / exe_name
+            if exe.is_file() and os.access(exe, os.X_OK):
+                result[version] = str(exe)
+                break
+    return result
+
+
+def platform_rule_matches(rule, version):
+    rule = str(rule or "").strip()
+    version = str(version or "").strip()
+
+    if not rule or rule.lower() == "auto":
+        rule = "8.*"
+
+    if rule == "8.*":
+        return version.startswith("8.")
+
+    if rule in ("8.3", "8.5"):
+        return version.startswith(rule + ".")
+
+    if rule.endswith(".*"):
+        return version.startswith(rule[:-1])
+
+    return version == rule
+
+
+def platform_candidate_versions(rule, settings=None, executable_names=()):
+    version_dirs = find_platform_version_dirs(settings)
+    executable_names = tuple(executable_names or ())
+    result = []
+
+    for version, version_dir in version_dirs.items():
+        if not platform_rule_matches(rule, version):
             continue
 
-        for exe_name in ("1cv8", "1cv8c"):
-            try:
-                for exe in root.rglob(exe_name):
-                    if exe.is_file():
-                        add_version(exe.parent)
-            except Exception:
-                pass
+        if executable_names and not any(
+            (version_dir / name).is_file()
+            and os.access(version_dir / name, os.X_OK)
+            for name in executable_names
+        ):
+            continue
 
-    return dict(sorted(found.items(), key=lambda x: version_key(x[0]), reverse=True))
+        result.append(version)
 
-def find_1cestart(configured=""):
+    result.sort(key=version_key, reverse=True)
+    return result
+
+
+def resolve_platform_version(rule, settings=None, executable_names=()):
+    matches = platform_candidate_versions(
+        rule,
+        settings=settings,
+        executable_names=executable_names,
+    )
+    return matches[0] if matches else ""
+
+
+def resolve_platform_executable(rule, settings=None, executable_names=()):
+    executable_names = tuple(
+        executable_names or ("1cv8c", "1cv8", "1cv8s")
+    )
+
+    version = resolve_platform_version(
+        rule,
+        settings=settings,
+        executable_names=executable_names,
+    )
+    if not version:
+        return ""
+
+    version_dir = find_platform_version_dirs(settings).get(version)
+    if version_dir is None:
+        return ""
+
+    for name in executable_names:
+        exe = version_dir / name
+        if exe.is_file() and os.access(exe, os.X_OK):
+            return str(exe)
+
+    return ""
+
+
+def find_1cestart(configured="", settings=None):
+    root = platform_root_from_settings(settings)
     candidates = [
-        configured,
+        str(configured or "").strip(),
+        str(root / "common" / "1cestart"),
         DEFAULT_1CESTART,
-        "/opt/1C/v8.3/common/1cestart",
-        "/opt/1C/v8.5/common/1cestart",
         shutil.which("1cestart") or "",
     ]
 
-    for c in candidates:
-        if c and Path(c).exists() and os.access(c, os.X_OK):
-            return c
+    for candidate in candidates:
+        if (
+            candidate
+            and Path(candidate).is_file()
+            and os.access(candidate, os.X_OK)
+        ):
+            return candidate
 
     return ""
 
 
 def select_platform_exe_for_base(base: dict, settings: dict, mode: str):
-    version = (base.get("platform_version") or "8.*").strip()
-    client_mode = (base.get("client_mode") or "thin").strip().lower()
+    base = base or {}
+    settings = settings or {}
 
-    if version == "8.*":
-        launcher = find_1cestart(settings.get("one_c_common_path") or settings.get("one_c_start") or "")
-        if launcher:
-            return launcher
+    rule = str(
+        base.get("platform_version") or "8.*"
+    ).strip() or "8.*"
 
-    platforms = find_platforms()
+    client_mode = str(
+        base.get("client_mode") or "thin"
+    ).strip().lower()
 
-    selected = ""
-    if version in platforms:
-        selected = platforms[version]
+    mode = str(mode or "ENTERPRISE").strip().upper()
+
+    if mode == "DESIGNER":
+        executable_names = ("1cv8",)
+    elif client_mode in ("thick", "толстый", "толстый клиент"):
+        executable_names = ("1cv8", "1cv8c", "1cv8s")
     else:
-        prefix = ""
-        if version in ("8.3", "8.5"):
-            prefix = version + "."
-        elif version.endswith(".*"):
-            prefix = version[:-2] + "."
+        executable_names = ("1cv8c", "1cv8", "1cv8s")
 
-        if prefix:
-            matches = [(v, e) for v, e in platforms.items() if v.startswith(prefix)]
-            if matches:
-                matches.sort(key=lambda x: version_key(x[0]), reverse=True)
-                selected = matches[0][1]
+    for key in ("platform_path", "platform_exe"):
+        raw = str(base.get(key) or "").strip()
+        if not raw:
+            continue
 
-    if not selected:
-        configured = settings.get("selected_platform") or ""
-        if configured and Path(configured).exists():
-            selected = configured
+        candidate = Path(raw).expanduser()
+        if (
+            candidate.is_file()
+            and candidate.name in executable_names
+            and platform_rule_matches(rule, candidate.parent.name)
+            and os.access(candidate, os.X_OK)
+        ):
+            return str(candidate)
 
-    if not selected and platforms:
-        selected = next(iter(platforms.values()))
-
-    if not selected:
-        return ""
-
-    version_dir = Path(selected).parent
-
-    if mode == "ENTERPRISE":
-        if client_mode in ("thick", "толстый"):
-            order = ["1cv8s", "1cv8", "1cv8c", "1cestart"]
-        else:
-            order = ["1cv8c", "1cv8", "1cv8s", "1cestart"]
-    else:
-        order = ["1cv8", "1cv8c", "1cv8s", "1cestart"]
-
-    for name in order:
-        exe = version_dir / name
-        if exe.exists() and os.access(exe, os.X_OK):
-            return str(exe)
-
-    return selected
+    return resolve_platform_executable(
+        rule,
+        settings=settings,
+        executable_names=executable_names,
+    )
 
 
 def build_1c_args(base: dict, settings: dict, mode: str):
@@ -676,9 +780,9 @@ def known_platform_versions(settings=None, current=""):
     result = ["8.*", "8.3", "8.5"]
 
     try:
-        for v in find_platforms().keys():
-            if v not in result:
-                result.append(v)
+        for version in find_platform_version_dirs(settings).keys():
+            if version not in result:
+                result.append(version)
     except Exception:
         pass
 
@@ -1491,8 +1595,13 @@ def unpack_update_archives_in_folder(folder: Path, log_func=None) -> None:
         return
 
     archives = []
+
+    # Ищем архив обновления только непосредственно в каталоге релиза.
+    # Нельзя использовать rglob(): внутри дистрибутива 1С могут находиться
+    # служебные ZIP (например "Обмены данными/.../Правила конвертации.zip"),
+    # которые не являются пакетами обновления конфигурации.
     for pattern in ("*.zip", "*.rar", "*.7z", "*.tar", "*.tar.gz", "*.tgz"):
-        archives.extend([p for p in folder.rglob(pattern) if p.is_file()])
+        archives.extend([p for p in folder.glob(pattern) if p.is_file()])
 
     for archive in sorted(archives, key=lambda p: len(str(p))):
         if find_update_file_in_dir(folder):
@@ -1608,7 +1717,8 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
             transient_for=parent,
             flags=0,
         )
-        self.set_default_size(680, 470)
+        self.set_default_size(860, 520)
+        self.set_resizable(True)
         self.add_button("OK", Gtk.ResponseType.OK)
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
 
@@ -1617,69 +1727,140 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
         main.set_border_width(12)
         box.add(main)
 
-        main.pack_start(Ui.label("Выберите версию платформы для строки базы:"), False, False, 0)
-
-        self.store = Gtk.ListStore(str, str)
-        self.tree = Gtk.TreeView(model=self.store)
-        self.tree.set_headers_visible(True)
-        self.tree.set_enable_tree_lines(True)
-
-        r1 = Gtk.CellRendererText()
-        c1 = Gtk.TreeViewColumn("Версия", r1, text=0)
-        c1.set_fixed_width(160)
-        c1.set_resizable(True)
-        self.tree.append_column(c1)
-
-        r2 = Gtk.CellRendererText()
-        c2 = Gtk.TreeViewColumn("Исполняемый файл / режим выбора", r2, text=1)
-        c2.set_expand(True)
-        c2.set_resizable(True)
-        self.tree.append_column(c2)
-
-        rows = [
-            ("8.*", "любая самая свежая установленная версия"),
-            ("8.3", "самая свежая установленная версия 8.3"),
-            ("8.5", "самая свежая установленная версия 8.5"),
-        ]
-
-        try:
-            for version, exe in find_platforms().items():
-                rows.append((version, exe))
-        except Exception:
-            pass
-
-        seen = set()
-        for version, description in rows:
-            if version in seen:
-                continue
-            seen.add(version)
-            self.store.append([version, description])
-
-        sw = Gtk.ScrolledWindow()
-        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sw.add(self.tree)
-        main.pack_start(sw, True, True, 0)
-
         main.pack_start(
             Ui.label(
-                "<small>8.* — самая свежая установленная платформа. "
-                "8.3/8.5 — самая свежая установленная платформа выбранного семейства.</small>"
+                "Выберите правило или конкретную установленную версию платформы:"
             ),
             False,
             False,
             0,
         )
 
-        self.tree.connect("row-activated", self.on_row_activated)
+        settings = {}
+        try:
+            config = load_json(find_config_file(), {})
+            settings = dict(config.get("settings") or {})
+        except Exception:
+            settings = {}
+
+        self.store = Gtk.ListStore(str, str)
+        self.tree = Gtk.TreeView(model=self.store)
+        self.tree.set_headers_visible(True)
+        self.tree.set_enable_tree_lines(True)
+        self.tree.set_hexpand(True)
+        self.tree.set_vexpand(True)
+
+        r1 = Gtk.CellRendererText()
+        c1 = Gtk.TreeViewColumn("Версия / правило", r1, text=0)
+        c1.set_min_width(150)
+        c1.set_resizable(True)
+        self.tree.append_column(c1)
+
+        r2 = Gtk.CellRendererText()
+        c2 = Gtk.TreeViewColumn(
+            "Фактически будет использовано",
+            r2,
+            text=1,
+        )
+        c2.set_expand(True)
+        c2.set_resizable(True)
+        self.tree.append_column(c2)
+
+        rows = []
+
+        for rule in ("8.*", "8.3", "8.5"):
+            resolved = resolve_platform_version(
+                rule,
+                settings=settings,
+            )
+            exe = resolve_platform_executable(
+                rule,
+                settings=settings,
+                executable_names=("1cv8c", "1cv8"),
+            )
+
+            if resolved:
+                description = resolved
+                if exe:
+                    description += f" — {exe}"
+            else:
+                description = "подходящая установленная платформа не найдена"
+
+            rows.append((rule, description))
+
+        for version, version_dir in find_platform_version_dirs(settings).items():
+            executables = []
+            for exe_name in ("1cv8", "1cv8c", "1cv8s"):
+                if (version_dir / exe_name).is_file():
+                    executables.append(exe_name)
+
+            description = str(version_dir)
+            if executables:
+                description += " — " + ", ".join(executables)
+
+            rows.append((version, description))
 
         current = str(current or "").strip()
-        if current:
-            it = self.store.get_iter_first()
-            while it:
-                if self.store[it][0] == current:
-                    self.tree.get_selection().select_iter(it)
-                    break
-                it = self.store.iter_next(it)
+        selected_iter = None
+        seen = set()
+
+        for version, description in rows:
+            if version in seen:
+                continue
+
+            seen.add(version)
+            tree_iter = self.store.append([version, description])
+            if version == current:
+                selected_iter = tree_iter
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(
+            Gtk.PolicyType.AUTOMATIC,
+            Gtk.PolicyType.AUTOMATIC,
+        )
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
+        scroll.set_min_content_width(760)
+        scroll.set_min_content_height(330)
+        scroll.add(self.tree)
+        main.pack_start(scroll, True, True, 0)
+
+        hint = Ui.label(
+            "<small>"
+            "8.* — самая свежая установленная 8.x; "
+            "8.3 / 8.5 — самая свежая версия соответствующей ветки. "
+            "Конкретный номер фиксирует точную версию."
+            "</small>"
+        )
+        try:
+            hint.set_line_wrap(True)
+        except Exception:
+            pass
+        main.pack_start(hint, False, False, 0)
+
+        if selected_iter is None:
+            first = self.store.get_iter_first()
+            if first is not None:
+                selected_iter = first
+
+        if selected_iter is not None:
+            selection = self.tree.get_selection()
+            selection.select_iter(selected_iter)
+            try:
+                self.tree.scroll_to_cell(
+                    self.store.get_path(selected_iter),
+                    None,
+                    False,
+                    0.0,
+                    0.0,
+                )
+            except Exception:
+                pass
+
+        self.tree.connect(
+            "row-activated",
+            lambda *_args: self.response(Gtk.ResponseType.OK),
+        )
 
         self.show_all()
 
@@ -7294,104 +7475,27 @@ class MainWindow(Gtk.Window):
 
 
 
-    def resolve_1c_executable(self, vals=None, designer=False, prefer_thin=True):
-        """Подобрать исполняемый файл 1С.
-
-        Для web-баз важно запускать 1cv8c напрямую.
-        /opt/1cv8/common/1cestart часто открывает список баз и игнорирует прямой /WS.
-        """
-        import shutil
-
+    def resolve_1c_executable(
+        self,
+        vals=None,
+        designer=False,
+        prefer_thin=True,
+    ):
         vals = vals or self.selected_base_values() or {}
-        base = self.selected_base_config(vals)
+        base = dict(self.selected_base_config(vals) or {})
 
         if prefer_thin:
-            preferred_names = ["1cv8c", "1cv8"]
-        elif designer:
-            preferred_names = ["1cv8", "1cv8c"]
-        else:
-            preferred_names = ["1cv8c", "1cv8"]
+            base["client_mode"] = "thin"
+        elif not base.get("client_mode"):
+            base["client_mode"] = "thick"
 
-        raw_candidates = [
-            base.get("platform_path"),
-            base.get("platform_exe"),
-            self.settings.get("selected_platform"),
-            self.settings.get("one_c_start"),
-        ]
+        mode = "DESIGNER" if designer else "ENTERPRISE"
 
-        # Если указан конкретный путь к 1cv8/1cv8c — используем его.
-        # 1cestart как прямой запуск web-базы не берем, если prefer_thin=True.
-        for value in raw_candidates:
-            if not value:
-                continue
-
-            value = str(value).strip()
-
-            if "/" not in value:
-                continue
-
-            path = Path(value).expanduser()
-
-            if not path.exists() or not path.is_file():
-                continue
-
-            if prefer_thin and path.name.lower() == "1cestart":
-                continue
-
-            return str(path)
-
-        platform_value = str(
-            base.get("platform_version")
-            or base.get("platform")
-            or vals.get("platform")
-            or self.settings.get("platform_version")
-            or ""
-        ).strip()
-
-        roots = [
-            Path("/opt/1cv8/x86_64"),
-            Path("/opt/1cv8/i386"),
-            Path("/opt/1C/v8.3/x86_64"),
-            Path("/opt/1C/v8.3/i386"),
-            Path("/opt/1C/v8.5/x86_64"),
-            Path("/opt/1C/v8.5/i386"),
-        ]
-
-        version_dirs = []
-
-        for root in roots:
-            if not root.exists():
-                continue
-
-            if platform_value and platform_value not in ("auto", "8.*"):
-                version_dirs.extend(sorted(root.glob(platform_value + "*"), reverse=True))
-
-            version_dirs.extend(sorted([x for x in root.iterdir() if x.is_dir()], reverse=True))
-
-        seen_dirs = []
-
-        for d in version_dirs:
-            if d in seen_dirs:
-                continue
-
-            seen_dirs.append(d)
-
-            for exe_name in preferred_names:
-                exe = d / exe_name
-                if exe.exists() and exe.is_file():
-                    return str(exe)
-
-        for exe_name in preferred_names:
-            found = shutil.which(exe_name)
-            if found:
-                return found
-
-        # Последний fallback только если ничего другого не нашли.
-        common = Path("/opt/1cv8/common/1cestart")
-        if common.exists() and not prefer_thin:
-            return str(common)
-
-        return ""
+        return select_platform_exe_for_base(
+            base,
+            self.settings,
+            mode,
+        )
 
 
 
@@ -7403,131 +7507,48 @@ class MainWindow(Gtk.Window):
         return f'"{value}"'
 
     def find_direct_1cv8c(self, platform_value=""):
-        """Найти именно 1cv8c, не 1cestart."""
-        import shutil
+        rule = str(platform_value or "8.*").strip() or "8.*"
 
-        platform_value = str(platform_value or "").strip()
-
-        roots = [
-            Path("/opt/1cv8/x86_64"),
-            Path("/opt/1cv8/i386"),
-            Path("/opt/1C/v8.3/x86_64"),
-            Path("/opt/1C/v8.3/i386"),
-            Path("/opt/1C/v8.5/x86_64"),
-            Path("/opt/1C/v8.5/i386"),
-        ]
-
-        version_dirs = []
-
-        for root in roots:
-            if not root.exists():
-                continue
-
-            if platform_value and platform_value not in ("auto", "8.*"):
-                version_dirs.extend(sorted(root.glob(platform_value + "*"), reverse=True))
-
-            version_dirs.extend(sorted([x for x in root.iterdir() if x.is_dir()], reverse=True))
-
-        seen = set()
-
-        for d in version_dirs:
-            key = str(d)
-            if key in seen:
-                continue
-
-            seen.add(key)
-
-            exe = d / "1cv8c"
-            if exe.exists() and exe.is_file():
-                return str(exe)
-
-        found = shutil.which("1cv8c")
-        if found:
-            return found
-
-        return ""
+        return resolve_platform_executable(
+            rule,
+            settings=self.settings,
+            executable_names=("1cv8c",),
+        )
 
 
 
 
 
     def resolve_web_1c_executable(self, vals=None, base=None):
-        """Для web-базы нужен прямой тонкий клиент 1cv8c, не 1cv8 и не 1cestart.
-
-        Для платформы 8.3 в этом окружении предпочитаем 8.3.27.1786,
-        потому web-сервер опубликован на ней.
-        """
         vals = vals or self.selected_base_values() or {}
-        base = base or self.selected_base_config(vals) or {}
+        base = dict(base or self.selected_base_config(vals) or {})
 
-        platform_value = str(
+        rule = str(
             vals.get("platform")
             or base.get("platform_version")
             or base.get("platform")
-            or ""
-        ).strip()
+            or "8.*"
+        ).strip() or "8.*"
 
-        explicit_candidates = []
-
-        # Если в базе указан точный путь к 1cv8c — он важнее.
         for key in ("platform_path", "platform_exe"):
-            value = str(base.get(key) or "").strip()
-            if value:
-                explicit_candidates.append(Path(value).expanduser())
-
-        # Для web 8.3 принудительно предпочитаем 8.3.27.1786.
-        if platform_value == "8.3" or platform_value.startswith("8.3"):
-            explicit_candidates.append(Path("/opt/1cv8/x86_64/8.3.27.1786/1cv8c"))
-
-        if platform_value and platform_value not in ("8.3", "8.5", "auto", "8.*"):
-            explicit_candidates.extend([
-                Path("/opt/1cv8/x86_64") / platform_value / "1cv8c",
-                Path("/opt/1C/v8.3/x86_64") / platform_value / "1cv8c",
-                Path("/opt/1C/v8.5/x86_64") / platform_value / "1cv8c",
-            ])
-
-        for exe in explicit_candidates:
-            try:
-                if exe.exists() and exe.is_file() and exe.name == "1cv8c":
-                    return str(exe)
-            except Exception:
-                pass
-
-        roots = [
-            Path("/opt/1cv8/x86_64"),
-            Path("/opt/1C/v8.3/x86_64"),
-            Path("/opt/1C/v8.5/x86_64"),
-            Path("/opt/1cv8/i386"),
-            Path("/opt/1C/v8.3/i386"),
-            Path("/opt/1C/v8.5/i386"),
-        ]
-
-        version_dirs = []
-
-        for root in roots:
-            if not root.exists():
+            raw = str(base.get(key) or "").strip()
+            if not raw:
                 continue
 
-            for d in root.iterdir():
-                if not d.is_dir():
-                    continue
+            candidate = Path(raw).expanduser()
+            if (
+                candidate.is_file()
+                and candidate.name == "1cv8c"
+                and platform_rule_matches(rule, candidate.parent.name)
+                and os.access(candidate, os.X_OK)
+            ):
+                return str(candidate)
 
-                if platform_value in ("8.3", "8.5"):
-                    if not d.name.startswith(platform_value + "."):
-                        continue
-                elif platform_value and platform_value not in ("auto", "8.*"):
-                    if not d.name.startswith(platform_value):
-                        continue
-
-                version_dirs.append(d)
-
-        # Не выбираем 1cv8. Только 1cv8c.
-        for d in sorted(version_dirs):
-            exe = d / "1cv8c"
-            if exe.exists() and exe.is_file():
-                return str(exe)
-
-        return ""
+        return resolve_platform_executable(
+            rule,
+            settings=self.settings,
+            executable_names=("1cv8c",),
+        )
 
 
 
@@ -10551,16 +10572,21 @@ class MainWindow(Gtk.Window):
     
 
     def _build_settings_tab(self):
-        tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        tab = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=10,
+        )
         tab.set_border_width(10)
-        self.notebook.append_page(tab, Ui.label("▤  Настройки программы"))
+        self.notebook.append_page(
+            tab,
+            Ui.label("▤  Настройки программы"),
+        )
         self._settings_widgets.clear()
 
         inner = Gtk.Notebook()
         tab.pack_start(inner, True, True, 0)
 
         paths = [
-            ("1cestart:", self.settings.get("one_c_start", "/opt/1cv8/common/1cestart")),
             ("Папка обновлений конфигураций:", self.settings.get("updates_dir", "/mnt/DataStore/Updater1C/1c-updates")),
             ("Папка новых файловых баз:", self.settings.get("default_new_base_dir", "/mnt/DataStore/bases")),
             ("Папка скачивания платформ:", self.settings.get("platform_download_dir", "/mnt/DataStore/Updater1C/1c-platforms")),
@@ -10570,10 +10596,19 @@ class MainWindow(Gtk.Window):
         inner.append_page(self._form_tab(paths), Ui.label("Основные пути"))
 
         platform = [
-            ("Запуск web-баз:", self.settings.get("web_launch_mode", "1cestart")),
-            ("Платформа для запуска:", self.settings.get("selected_platform", "/opt/1cv8/x86_64/8.3.27.2130/1cv8")),
+            (
+                "Каталог установки платформ 1С:",
+                str(platform_root_from_settings(self.settings)),
+            ),
+            (
+                "Запуск web-баз:",
+                self.settings.get("web_launch_mode", "1cestart"),
+            ),
         ]
-        inner.append_page(self._form_tab(platform, combos=True), Ui.label("Платформа 1С"))
+        inner.append_page(
+            self._form_tab(platform, combos=True),
+            Ui.label("Платформа 1С"),
+        )
 
         inner.append_page(self._build_its_tab(), Ui.label("ИТС"))
 
@@ -10581,17 +10616,27 @@ class MainWindow(Gtk.Window):
             ("Внешняя обработка проверки метаданных .epf:", self.settings.get("metadata_probe_path", "/opt/updater1c-linux/tools/metadata_probe/DbInfo.epf")),
             ("Метод определения конфигурации:", self.settings.get("metadata_detection_method", "auto")),
         ]
-        inner.append_page(self._form_tab(service, service=True), Ui.label("Служебное"))
+        inner.append_page(
+            self._form_tab(service, service=True),
+            Ui.label("Служебное"),
+        )
 
-        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+        )
         tab.pack_start(buttons, False, False, 0)
+
         btn_save_settings = Ui.button("сохранить настройки")
         btn_save_settings.connect("clicked", self.on_save_settings_real)
         buttons.pack_start(btn_save_settings, False, False, 0)
 
-        find_platforms = Ui.button("Найти платформы 1С")
-        find_platforms.connect("clicked", self.on_find_platforms_from_settings)
-        buttons.pack_start(find_platforms, False, False, 0)
+        find_platforms_button = Ui.button("Найти платформы 1С")
+        find_platforms_button.connect(
+            "clicked",
+            self.on_find_platforms_from_settings,
+        )
+        buttons.pack_start(find_platforms_button, False, False, 0)
 
 
     def _build_its_tab(self):
@@ -10677,10 +10722,25 @@ class MainWindow(Gtk.Window):
 
     def on_save_settings_real(self, *_):
         self.collect_settings_from_widgets()
+
+        root = platform_root_from_settings(self.settings)
+        self.settings["platform_root"] = str(root)
+
+        common_starter = root / "common" / "1cestart"
+        self.settings["one_c_start"] = str(common_starter)
+        self.settings["one_c_common_path"] = str(common_starter)
+
+        self.settings.pop("selected_platform", None)
+
         self.save_its_settings_to_store()
+
         self.config["settings"] = self.settings
         save_json(self.config_path, self.config)
-        self._append_log("Настройки сохранены.")
+
+        self._append_log(
+            "Настройки сохранены. Каталог платформ 1С: "
+            + self.settings["platform_root"]
+        )
 
     def collect_settings_from_widgets(self):
         """Считывает значения всех полей вкладки настроек перед сохранением."""
@@ -10697,58 +10757,122 @@ class MainWindow(Gtk.Window):
                 self._append_log(f"Не удалось прочитать настройку {key}: {type(error).__name__}: {error}")
 
     def on_find_platforms_from_settings(self, *_):
-        """Открывает штатный диалог поиска/выбора платформы."""
-        try:
-            dialog = PlatformDownloadDialog(self)
-            response = dialog.run()
-            if response == Gtk.ResponseType.OK:
-                selected = getattr(dialog, "selected_version", "") or ""
-                if selected:
-                    self.settings["selected_platform"] = str(selected)
-                    widget = self._settings_widgets.get("selected_platform")
-                    if widget is not None and hasattr(widget, "set_active"):
-                        combo_set_values(widget, [str(selected)], str(selected))
-                    elif widget is not None:
-                        widget.set_text(str(selected))
-                    self._append_log(f"Выбрана платформа: {selected}. Нажмите «сохранить настройки»." )
-            dialog.destroy()
-        except Exception as error:
-            self._append_log(f"Не удалось открыть поиск платформ: {type(error).__name__}: {error}")
+        self.collect_settings_from_widgets()
+
+        root = platform_root_from_settings(self.settings)
+        self.settings["platform_root"] = str(root)
+
+        found = find_platform_version_dirs(self.settings)
+
+        lines = [
+            f"Каталог установки: {root}",
+            "",
+        ]
+
+        for rule in ("8.*", "8.3", "8.5"):
+            resolved = resolve_platform_version(
+                rule,
+                settings=self.settings,
+            )
+            lines.append(f"{rule} -> {resolved or 'не найдено'}")
+
+        lines.append("")
+
+        if found:
+            lines.append("Установленные версии:")
+            for version, version_dir in found.items():
+                names = []
+                for exe_name in ("1cv8", "1cv8c", "1cv8s"):
+                    if (version_dir / exe_name).is_file():
+                        names.append(exe_name)
+
+                suffix = (
+                    ", ".join(names)
+                    if names
+                    else "нет исполняемых файлов"
+                )
+                lines.append(f"{version}: {version_dir} [{suffix}]")
+        else:
+            lines.append(
+                "Установленные платформы в этом каталоге не найдены."
+            )
+
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=0,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text="Установленные платформы 1С",
+        )
+        dialog.format_secondary_text("\n".join(lines))
+        dialog.run()
+        dialog.destroy()
+
+        self._append_log(
+            "Поиск платформ 1С: "
+            + (
+                ", ".join(found.keys())
+                if found
+                else "ничего не найдено"
+            )
+        )
 
 
     def _form_tab(self, rows, combos=False, service=False):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+        )
         box.set_border_width(10)
+
         grid = Gtk.Grid()
         grid.set_column_spacing(12)
         grid.set_row_spacing(12)
         box.pack_start(grid, False, False, 0)
 
         key_by_label = {
-            "1cestart:": "one_c_start",
             "Папка обновлений конфигураций:": "updates_dir",
             "Папка новых файловых баз:": "default_new_base_dir",
             "Папка скачивания платформ:": "platform_download_dir",
             "Папка резервных копий:": "backup_dir",
             "Папка логов:": "reports_dir",
+            "Каталог установки платформ 1С:": "platform_root",
             "Запуск web-баз:": "web_launch_mode",
-            "Платформа для запуска:": "selected_platform",
             "Внешняя обработка проверки метаданных .epf:": "metadata_probe_path",
             "Метод определения конфигурации:": "metadata_detection_method",
         }
 
         for i, (label, value) in enumerate(rows):
             grid.attach(Ui.label(label), 0, i, 1, 1)
-            if combos and i < 2:
-                w = Ui.combo([str(value)])
+
+            if combos and label == "Запуск web-баз:":
+                w = Ui.combo(["1cestart", "direct"])
+                combo_set_values(
+                    w,
+                    ["1cestart", "direct"],
+                    str(value or "1cestart"),
+                )
             else:
                 w = Ui.entry(value)
                 if "Пароль" in label:
                     w.set_visibility(False)
-            if service and label == "Внешняя обработка проверки метаданных .epf:":
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+            if (
+                service
+                and label
+                == "Внешняя обработка проверки метаданных .epf:"
+            ):
+                row = Gtk.Box(
+                    orientation=Gtk.Orientation.HORIZONTAL,
+                    spacing=6,
+                )
                 row.pack_start(w, True, True, 0)
-                row.pack_start(Gtk.Button(label="..."), False, False, 0)
+                row.pack_start(
+                    Gtk.Button(label="..."),
+                    False,
+                    False,
+                    0,
+                )
                 grid.attach(row, 1, i, 1, 1)
             else:
                 grid.attach(w, 1, i, 1, 1)
@@ -10756,6 +10880,7 @@ class MainWindow(Gtk.Window):
             key = key_by_label.get(label)
             if key:
                 self._settings_widgets[key] = w
+
         return box
 
     def _build_scripts_tab(self):

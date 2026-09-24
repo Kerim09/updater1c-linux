@@ -95,6 +95,24 @@ def _v8i_quoted_value(value: str) -> str:
     return value.replace('""', '"')
 
 
+def _folder_for_v8i(value: str) -> str:
+    """Нормализует группу во внешний формат ibases.v8i."""
+    value = _v8i_quoted_value(str(value or "").strip())
+
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        value = value[1:-1].strip()
+
+    value = value.strip()
+
+    if not value or value == "/":
+        return "/"
+
+    # Во внутреннем представлении ведущий / нам не важен.
+    value = value.lstrip("/")
+
+    return "/" + value
+
+
 def _extract_connect_value(connect: str, key: str) -> str:
     connect = str(connect or "")
     match = re.search(
@@ -356,7 +374,7 @@ def _section_for_base(base: dict, old_section: dict | None = None) -> dict:
         lines = [f"[{name}]"]
 
     lines = _replace_value(lines, "Connect", connect_value)
-    lines = _replace_value(lines, "Folder", f'"{_escape(group)}"' if group else None)
+    lines = _replace_value(lines, "Folder", _folder_for_v8i(group))
 
     values = _section_values({"lines": lines})
     if "app" not in values:
@@ -588,39 +606,87 @@ def _restore(window, bases_snapshot) -> None:
 
 
 def _sync_delta(window, before: list, after: list) -> tuple[int, int, int]:
-    before_real = [item for item in before if isinstance(item, dict) and not _is_group(item)]
-    after_real = [item for item in after if isinstance(item, dict) and not _is_group(item)]
+    """
+    Синхронизирует изменения без позиционного сопоставления элементов.
 
-    changed = 0
+    Порядок баз в дереве не является идентификатором базы.
+    Сравнение выполняется исключительно по _sync_key().
+    """
+    before_real = [
+        item
+        for item in before
+        if isinstance(item, dict) and not _is_group(item)
+    ]
+
+    after_real = [
+        item
+        for item in after
+        if isinstance(item, dict) and not _is_group(item)
+    ]
+
+    before_by_key = {}
+    after_by_key = {}
+
+    before_order = []
+    after_order = []
+
+    for item in before_real:
+        key = _sync_key(item)
+        if key is None:
+            continue
+
+        if key not in before_by_key:
+            before_order.append(key)
+
+        before_by_key[key] = item
+
+    for item in after_real:
+        key = _sync_key(item)
+        if key is None:
+            continue
+
+        if key not in after_by_key:
+            after_order.append(key)
+
+        after_by_key[key] = item
+
     added = 0
+    changed = 0
     removed = 0
-    count = max(len(before_real), len(after_real))
 
-    for index in range(count):
-        old = before_real[index] if index < len(before_real) else None
-        new = after_real[index] if index < len(after_real) else None
-
-        if old is None and new is not None:
-            _upsert(window, new)
-            added += 1
+    # Существующие базы:
+    # изменение порядка не считается изменением базы.
+    for key in after_order:
+        if key not in before_by_key:
             continue
 
-        if new is None and old is not None:
-            if _remove(window, old):
-                removed += 1
-            continue
+        old = before_by_key[key]
+        new = after_by_key[key]
 
         if old == new:
             continue
 
-        if _sync_key(old) == _sync_key(new):
-            _upsert(window, new, old_base=old)
-            changed += 1
-        else:
-            _upsert(window, new, old_base=old)
-            changed += 1
+        _upsert(window, new, old_base=old)
+        changed += 1
+
+    # Новые базы.
+    for key in after_order:
+        if key in before_by_key:
+            continue
+
+        _upsert(window, after_by_key[key])
+        added += 1
+
+    # Удалённые базы.
+    for key in before_order:
+        if key in after_by_key:
+            continue
+
+        _remove(window, before_by_key[key])
+        removed += 1
 
     return added, changed, removed
+
 
 
 def _reconcile_from_v8i(window, automatic: bool) -> tuple[int, int, int]:
@@ -655,9 +721,11 @@ def _reconcile_from_v8i(window, automatic: bool) -> tuple[int, int, int]:
         if key is None:
             continue
 
+        # ВАЖНО:
+        # файловая база должна импортироваться даже если её каталог
+        # сейчас не смонтирован или временно недоступен.
+        # Отсутствие каталога не означает удаление базы из списка 1С.
         kind, connect = _kind_connect(item)
-        if kind == "file" and connect and not Path(connect).expanduser().is_dir():
-            continue
 
         if key not in unique:
             ordered_keys.append(key)
@@ -718,7 +786,20 @@ def _reconcile_from_v8i(window, automatic: bool) -> tuple[int, int, int]:
         merged.append(result)
         updated += 1
 
-    removed = sum(1 for key in existing_by_key if key not in unique)
+    missing_existing = [
+        item
+        for key, item in existing_by_key.items()
+        if key not in unique
+    ]
+
+    if automatic:
+        # Startup sync должна быть неразрушающей.
+        # Временная ошибка разбора/доступности не означает,
+        # что пользователь действительно удалил базу.
+        merged.extend(missing_existing)
+        removed = 0
+    else:
+        removed = len(missing_existing)
 
     window.bases = merged
     _save_and_reload(window)

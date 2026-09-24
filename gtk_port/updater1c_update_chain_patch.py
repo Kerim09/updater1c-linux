@@ -503,6 +503,10 @@ def install(ns):
         current_version = _norm_version(current_version)
         single_step = bool(ns.get("UPDATER1C_UPDATE_SINGLE_STEP_MODE", True))
 
+        # Эта функция не получает объект base.
+        # Для информационной панели используем код программы обновления.
+        status_base = str(program or "-").strip() or "-"
+
         if not all_steps:
             return []
 
@@ -510,7 +514,7 @@ def install(ns):
             try:
                 mode_text = 'только один релиз' if single_step else 'цепочка до последнего релиза'
                 log_func(f"Режим установки: {mode_text}")
-                _u1c_status_update(base=getattr(base, "name", "") or getattr(base, "title", "") or "-", release=current_version or "-", step="-", action="Подбор обновлений", mode=mode_text, status="Выполняется")
+                _u1c_status_update(base=status_base, release=current_version or "-", step="-", action="Подбор обновлений", mode=mode_text, status="Выполняется")
                 log_func(f"Текущий релиз базы: {current_version or '-'}")
                 log_func("Доступные локальные релизы: " + ", ".join(_step_release(s) for s in all_steps))
             except Exception:
@@ -521,7 +525,7 @@ def install(ns):
         if not first:
             if log_func:
                 log_func("Не найден следующий допустимый релиз по UpdInfo.txt / FromVersions.")
-                _u1c_status_update(base=getattr(base, "name", "") or getattr(base, "title", "") or "-", release=current_version or "-", step="-", action="Подбор обновлений", mode=mode_text if "mode_text" in locals() else "-", status="Не найден следующий релиз")
+                _u1c_status_update(base=status_base, release=current_version or "-", step="-", action="Подбор обновлений", mode=mode_text if "mode_text" in locals() else "-", status="Не найден следующий релиз")
             return []
 
         if single_step:
@@ -530,11 +534,11 @@ def install(ns):
                 if meta.get("from_versions"):
                     next_rel = _step_release(first)
                     log_func(f"Выбран один шаг: {current_version or '-'} -> {next_rel}; FromVersions={';'.join(meta.get('from_versions'))}")
-                    _u1c_status_update(base=getattr(base, "name", "") or getattr(base, "title", "") or "-", release=next_rel, step=f"1 / 1", action="Выбран шаг обновления", mode=mode_text if "mode_text" in locals() else "только один релиз", status="Готово к установке")
+                    _u1c_status_update(base=status_base, release=next_rel, step=f"1 / 1", action="Выбран шаг обновления", mode=mode_text if "mode_text" in locals() else "только один релиз", status="Готово к установке")
                 else:
                     next_rel = _step_release(first)
                     log_func(f"Выбран один шаг: {current_version or '-'} -> {next_rel}; UpdInfo.txt не найден, выбран ближайший релиз.")
-                    _u1c_status_update(base=getattr(base, "name", "") or getattr(base, "title", "") or "-", release=next_rel, step=f"1 / 1", action="Выбран шаг обновления", mode=mode_text if "mode_text" in locals() else "только один релиз", status="Готово к установке")
+                    _u1c_status_update(base=status_base, release=next_rel, step=f"1 / 1", action="Выбран шаг обновления", mode=mode_text if "mode_text" in locals() else "только один релиз", status="Готово к установке")
             return [first]
 
         chain = []
@@ -558,10 +562,10 @@ def install(ns):
                 meta = _find_updinfo_for_step(step)
                 if meta.get("from_versions"):
                     log_func(f"Шаг цепочки: {cur or '-'} -> {rel}; FromVersions={';'.join(meta.get('from_versions'))}")
-                    _u1c_status_update(base=getattr(base, "name", "") or getattr(base, "title", "") or "-", release=rel, step=f"{len(chain) + 1}", action=f"Шаг цепочки {cur or '-'} → {rel}", mode=mode_text if "mode_text" in locals() else "цепочка", status="Подбор цепочки")
+                    _u1c_status_update(base=status_base, release=rel, step=f"{len(chain) + 1}", action=f"Шаг цепочки {cur or '-'} → {rel}", mode=mode_text if "mode_text" in locals() else "цепочка", status="Подбор цепочки")
                 else:
                     log_func(f"Шаг цепочки: {cur or '-'} -> {rel}; UpdInfo.txt не найден, fallback по версии.")
-                    _u1c_status_update(base=getattr(base, "name", "") or getattr(base, "title", "") or "-", release=rel, step=f"{len(chain) + 1}", action=f"Шаг цепочки {cur or '-'} → {rel}", mode=mode_text if "mode_text" in locals() else "цепочка", status="Подбор цепочки")
+                    _u1c_status_update(base=status_base, release=rel, step=f"{len(chain) + 1}", action=f"Шаг цепочки {cur or '-'} → {rel}", mode=mode_text if "mode_text" in locals() else "цепочка", status="Подбор цепочки")
 
             cur = rel
 

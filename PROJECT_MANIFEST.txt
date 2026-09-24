@@ -1,5 +1,5 @@
 Проект: updater1c-linux
-Текущий релиз: 1.2.17
+Текущий релиз: 1.2.18
 Основание релиза: исправление авторизованного скачивания обновлений с dl*.1c.ru
 Дата формирования: 2026-09-01
 
@@ -38,13 +38,13 @@ P0_P1_CHANGELOG.md
 P0_P1_WORK_PLAN.md
 PUBLISH_RELEASE_1.2.14.md
 PUBLISH_RELEASE_1.2.15.md
-PUBLISH_RELEASE_1.2.17.md
+PUBLISH_RELEASE_1.2.18.md
 README.md
 RELEASE_NOTES_v1.2.12.md
 RELEASE_NOTES_v1.2.13.md
 RELEASE_NOTES_v1.2.14.md
 RELEASE_NOTES_v1.2.15.md
-RELEASE_NOTES_v1.2.17.md
+RELEASE_NOTES_v1.2.18.md
 requirements.txt
 tests/run_credentials_tests.sh
 tests/test_credentials_persistence_unittest.py
