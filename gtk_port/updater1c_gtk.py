@@ -1890,6 +1890,26 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
             return model[it][0]
         return ""
 
+LAUNCH_PARAM_CATALOG = [
+    ("Интерфейс", "Отключить стартовые диалоги", "/DisableStartupDialogs"),
+    ("Интерфейс", "Отключить стартовые сообщения", "/DisableStartupMessages"),
+    ("Интерфейс", "Не обрезать журнал", "-NoTruncate"),
+    ("Обновление", "Разрешить динамическое обновление", "-Dynamic+"),
+    ("Обновление", "Запретить динамическое обновление", "-Dynamic-"),
+    ("Сеанс", "Передать параметр /C", "/C "),
+    ("Сеанс", "Передать параметр /UC", "/UC "),
+    ("Сеанс", "Разрешить работу при блокировке /UC", "/UC "),
+    ("Аутентификация", "Имя пользователя /N", "/N "),
+    ("Аутентификация", "Пароль /P", "/P "),
+    ("Локализация", "Язык интерфейса /L", "/L ru"),
+    ("Локализация", "Язык сеанса /VL", "/VL ru"),
+    ("Отладка", "Разрешить отладку /Debug", "/Debug"),
+    ("Отладка", "URL отладчика /DebuggerURL", "/DebuggerURL "),
+    ("Прочее", "Выполнить внешний файл /Execute", "/Execute "),
+    ("Прочее", "Открыть ссылку /URL", "/URL "),
+]
+
+
 class LaunchParamsDialog(Gtk.Dialog):
     def __init__(self, parent, current_text=""):
         super().__init__(
@@ -1897,7 +1917,7 @@ class LaunchParamsDialog(Gtk.Dialog):
             transient_for=parent,
             flags=0,
         )
-        self.set_default_size(620, 420)
+        self.set_default_size(820, 620)
         self.add_button("OK", Gtk.ResponseType.OK)
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
 
@@ -1907,7 +1927,41 @@ class LaunchParamsDialog(Gtk.Dialog):
         box.add(main)
 
         main.pack_start(Ui.label("<b>Дополнительные параметры запуска</b>"), False, False, 0)
+        main.pack_start(Ui.label(
+            "<small>Параметры применяются только к выбранной базе. "
+            "Двойной щелчок по строке каталога добавляет ключ в поле ниже.</small>"
+        ), False, False, 0)
 
+        # Каталог параметров. Он не заменяет ручной ввод: пользователь может
+        # выбрать типовой ключ и затем дописать его значение самостоятельно.
+        self.catalog_store = Gtk.ListStore(str, str, str)
+        for category, title, value in LAUNCH_PARAM_CATALOG:
+            self.catalog_store.append([category, title, value])
+
+        self.catalog = Gtk.TreeView(model=self.catalog_store)
+        self.catalog.set_headers_visible(True)
+        for index, title in enumerate(("Раздел", "Параметр", "Ключ")):
+            renderer = Gtk.CellRendererText()
+            column = Gtk.TreeViewColumn(title, renderer, text=index)
+            column.set_resizable(True)
+            if index == 1:
+                column.set_expand(True)
+            self.catalog.append_column(column)
+        self.catalog.connect("row-activated", self.on_catalog_activated)
+
+        catalog_sw = Gtk.ScrolledWindow()
+        catalog_sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        catalog_sw.set_min_content_height(250)
+        catalog_sw.add(self.catalog)
+        main.pack_start(catalog_sw, True, True, 0)
+
+        add_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        add_btn = Gtk.Button(label="Добавить выбранный параметр")
+        add_btn.connect("clicked", self.on_add_selected)
+        add_box.pack_start(add_btn, False, False, 0)
+        main.pack_start(add_box, False, False, 0)
+
+        main.pack_start(Ui.label("<b>Командная строка дополнительных параметров</b>"), False, False, 0)
         self.text = Gtk.TextView()
         self.text.set_monospace(True)
         self.text.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
@@ -1915,27 +1969,26 @@ class LaunchParamsDialog(Gtk.Dialog):
 
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw.set_min_content_height(120)
         sw.add(self.text)
         main.pack_start(sw, True, True, 0)
 
-        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        main.pack_start(buttons, False, False, 0)
-
-        presets = [
-            ("Отключить диалоги", "/DisableStartupDialogs"),
-            ("Отключить сообщения запуска", "/DisableStartupMessages"),
-            ("Не обрезать лог", "-NoTruncate"),
-            ("Разрешить динамическое обновление", "-Dynamic+"),
-            ("Запретить динамическое обновление", "-Dynamic-"),
-            ("Ключ /C", "/C "),
-        ]
-
-        for title, value in presets:
-            b = Gtk.Button(label=title)
-            b.connect("clicked", lambda _b, v=value: self.append_param(v))
-            buttons.pack_start(b, False, False, 0)
+        clear_btn = Gtk.Button(label="Очистить")
+        clear_btn.connect("clicked", lambda *_: self.text.get_buffer().set_text(""))
+        main.pack_start(clear_btn, False, False, 0)
 
         self.show_all()
+
+    def on_catalog_activated(self, tree, path, _column):
+        model = tree.get_model()
+        it = model.get_iter(path)
+        if it:
+            self.append_param(model[it][2])
+
+    def on_add_selected(self, *_):
+        model, it = self.catalog.get_selection().get_selected()
+        if it:
+            self.append_param(model[it][2])
 
     def append_param(self, value):
         buf = self.text.get_buffer()
