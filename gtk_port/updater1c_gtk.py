@@ -1891,23 +1891,99 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
         return ""
 
 LAUNCH_PARAM_CATALOG = [
-    ("Интерфейс", "Отключить стартовые диалоги", "/DisableStartupDialogs"),
-    ("Интерфейс", "Отключить стартовые сообщения", "/DisableStartupMessages"),
-    ("Интерфейс", "Не обрезать журнал", "-NoTruncate"),
-    ("Обновление", "Разрешить динамическое обновление", "-Dynamic+"),
-    ("Обновление", "Запретить динамическое обновление", "-Dynamic-"),
-    ("Сеанс", "Передать параметр /C", "/C "),
-    ("Сеанс", "Передать параметр /UC", "/UC "),
-    ("Сеанс", "Разрешить работу при блокировке /UC", "/UC "),
-    ("Аутентификация", "Имя пользователя /N", "/N "),
-    ("Аутентификация", "Пароль /P", "/P "),
-    ("Локализация", "Язык интерфейса /L", "/L ru"),
-    ("Локализация", "Язык сеанса /VL", "/VL ru"),
-    ("Отладка", "Разрешить отладку /Debug", "/Debug"),
-    ("Отладка", "URL отладчика /DebuggerURL", "/DebuggerURL "),
-    ("Прочее", "Выполнить внешний файл /Execute", "/Execute "),
-    ("Прочее", "Открыть ссылку /URL", "/URL "),
+    # Режим, раздел, понятное назначение, вставляемый фрагмент.
+    # ENTERPRISE/DESIGNER = общий параметр; DESIGNER = пакетная команда Конфигуратора.
+    ("ОБА", "Интерфейс", "Отключить стартовые диалоги", "/DisableStartupDialogs"),
+    ("ОБА", "Интерфейс", "Отключить стартовые сообщения", "/DisableStartupMessages"),
+    ("ОБА", "Вывод", "Записать сообщения в файл", "/Out "),
+    ("ОБА", "Вывод", "Не очищать файл /Out перед запуском", "-NoTruncate"),
+    ("ОБА", "Аутентификация", "Имя пользователя", "/N "),
+    ("ОБА", "Аутентификация", "Пароль пользователя", "/P "),
+    ("ОБА", "Аутентификация", "Разрешить Windows/ОС-аутентификацию", "/WA+"),
+    ("ОБА", "Аутентификация", "Запретить Windows/ОС-аутентификацию", "/WA-"),
+    ("ОБА", "Сеанс", "Передать параметр конфигурации", "/C "),
+    ("ОБА", "Сеанс", "Код разрешения при блокировке соединений", "/UC "),
+    ("ОБА", "Локализация", "Язык интерфейса", "/L ru"),
+    ("ОБА", "Локализация", "Язык/регион сеанса", "/VL ru"),
+    ("ENTERPRISE", "Режим приложения", "Автоматический выбор режима приложения", "/AppAutoCheckMode"),
+    ("ENTERPRISE", "Режим приложения", "Запустить управляемое приложение", "/RunModeManagedApplication"),
+    ("ENTERPRISE", "Режим приложения", "Запустить обычное приложение", "/RunModeOrdinaryApplication"),
+    ("ENTERPRISE", "Окно", "Обычный режим главного окна", "/MainWindowMode Normal"),
+    ("ENTERPRISE", "Окно", "Развёрнуть главное окно", "/MainWindowMode Maximized"),
+    ("ENTERPRISE", "Окно", "Полноэкранный режим", "/MainWindowMode FullScreen"),
+    ("ENTERPRISE", "Запуск", "Выполнить внешнюю обработку/отчёт", "/Execute "),
+    ("ENTERPRISE", "Запуск", "Открыть навигационную ссылку", "/URL "),
+    ("ОБА", "Отладка", "Разрешить отладку", "/Debug"),
+    ("ОБА", "Отладка", "Адрес сервера отладки", "/DebuggerURL "),
+    ("ОБА", "Обновление", "Разрешить динамическое обновление", "-Dynamic+"),
+    ("ОБА", "Обновление", "Запретить динамическое обновление", "-Dynamic-"),
+
+    ("DESIGNER", "ИБ", "Выгрузить информационную базу в DT", "/DumpIB "),
+    ("DESIGNER", "ИБ", "Загрузить информационную базу из DT", "/RestoreIB "),
+    ("DESIGNER", "ИБ", "Восстановить целостность структуры ИБ", "/IBRestoreIntegrity"),
+    ("DESIGNER", "ИБ", "Тестирование и исправление ИБ", "/IBCheckAndRepair"),
+    ("DESIGNER", "ИБ", "Тестирование ИБ без исправлений", "/IBCheckAndRepair -TestOnly"),
+    ("DESIGNER", "ИБ", "Тестирование: переиндексация", "/IBCheckAndRepair -ReIndex"),
+    ("DESIGNER", "ИБ", "Тестирование: пересчёт итогов", "/IBCheckAndRepair -RecalcTotals"),
+    ("DESIGNER", "ИБ", "Тестирование: сжатие таблиц", "/IBCheckAndRepair -IBCompression"),
+
+    ("DESIGNER", "Конфигурация", "Выгрузить конфигурацию в CF", "/DumpCfg "),
+    ("DESIGNER", "Конфигурация", "Загрузить конфигурацию из CF", "/LoadCfg "),
+    ("DESIGNER", "Конфигурация", "Выгрузить конфигурацию БД в CF", "/DumpDBCfg "),
+    ("DESIGNER", "Конфигурация", "Получить список конфигураций БД/расширений", "/DumpDBCfgList"),
+    ("DESIGNER", "Конфигурация", "Обновить конфигурацию БД", "/UpdateDBCfg"),
+    ("DESIGNER", "Конфигурация", "Обновить конфигурацию БД; предупреждения = ошибки", "/UpdateDBCfg -WarningsAsErrors"),
+    ("DESIGNER", "Конфигурация", "Обновить конфигурацию из CF/CFU", "/UpdateCfg "),
+    ("DESIGNER", "Конфигурация", "Откатить конфигурацию к конфигурации БД", "/RollbackCfg"),
+    ("DESIGNER", "Конфигурация", "Выгрузить конфигурацию в файлы", "/DumpConfigToFiles "),
+    ("DESIGNER", "Конфигурация", "Загрузить конфигурацию из файлов", "/LoadConfigFromFiles "),
+    ("DESIGNER", "Проверки", "Проверить программные модули", "/CheckModules"),
+    ("DESIGNER", "Проверки", "Проверить модули тонкого клиента", "/CheckModules -ThinClient"),
+    ("DESIGNER", "Проверки", "Проверить серверные модули", "/CheckModules -Server"),
+    ("DESIGNER", "Расширения", "Работать с указанным расширением", "-Extension "),
+    ("DESIGNER", "Расширения", "Обработать все расширения", "-AllExtensions"),
+    ("DESIGNER", "Пакетный режим", "Показать выполнение пакетной команды", "/Visible"),
+    ("DESIGNER", "Пакетный режим", "После команды запустить 1С:Предприятие", "/RunEnterprise"),
+
+    ("DESIGNER", "РИБ", "Отвязать узел РИБ от главного узла", "/ResetMasterNode"),
+
+    # Практические параметры, добавленные в ревизии 1.2.20.
+    ("ОБА", "Часто используемые", "Очистить клиентский кэш (тонкий клиент; диагностика)", "/ClearCache"),
+    ("ОБА", "Часто используемые", "Режим технического специалиста", "/TechnicalSpecialistMode"),
+    ("ОБА", "Лицензирование", "Искать аппаратные ключи защиты", "/UseHwLicenses+"),
+    ("ОБА", "Лицензирование", "Не искать аппаратные ключи защиты", "/UseHwLicenses-"),
+    ("ОБА", "Запуск", "Автоматически подобрать версию платформы", "/AppAutoCheckVersion+"),
+    ("ОБА", "Запуск", "Не подбирать версию платформы автоматически", "/AppAutoCheckVersion-"),
+    ("ОБА", "Запуск", "Автоматически устанавливать последнюю подходящую версию", "/AppAutoInstallLastVersion+"),
+    ("ОБА", "Запуск", "Не устанавливать новую версию автоматически", "/AppAutoInstallLastVersion-"),
+    ("ОБА", "Архитектура", "Только 64-битный клиент", "/AppArch x86_64"),
+    ("ОБА", "Архитектура", "Предпочитать 64-битный клиент", "/AppArch x86_64_prt"),
+    ("ОБА", "Архитектура", "Только 32-битный клиент", "/AppArch x86"),
+    ("ОБА", "Архитектура", "Предпочитать 32-битный клиент", "/AppArch x86_prt"),
+    ("ENTERPRISE", "Окно", "Рабочее место", "/MainWindowMode Workplace"),
+    ("ENTERPRISE", "Окно", "Встроенное рабочее место", "/MainWindowMode EmbeddedWorkplace"),
+    ("ENTERPRISE", "Окно", "Полноэкранное рабочее место", "/MainWindowMode FullscreenWorkplace"),
+    ("ENTERPRISE", "Окно", "Режим киоска", "/MainWindowMode Kiosk"),
+    ("ENTERPRISE", "Интерфейс", "Не открывать формы начальной страницы", "/DisableHomePageForms"),
+    ("ОБА", "Интерфейс", "Не показывать заставку при запуске", "/DisableSplash"),
+    ("ОБА", "Диагностика", "Не показывать диалог неисправимой ошибки", "/DisableUnrecoverableErrorMessage"),
+    ("ENTERPRISE", "Интерфейс", "Показать список уведомлений при запуске", "/DisplayUserNotificationList"),
+    ("ENTERPRISE", "Разделители", "Установить разделители данных", "/Z "),
+    ("ENTERPRISE", "Тестирование", "Запустить как менеджер тестирования", "/TestManager"),
+    ("ENTERPRISE", "Тестирование", "Запустить как клиент тестирования", "/TestClient"),
+    ("ENTERPRISE", "Тестирование", "Клиент тестирования: TCP-порт", "-TPort"),
+    ("ENTERPRISE", "Тестирование", "Клиент тестирования: идентификатор клиента", "-TestClientID"),
+    ("ENTERPRISE", "Тестирование", "Клиент тестирования: URL публикации", "-TURL="),
+    ("ENTERPRISE", "Тестирование", "Записывать действия пользователя для сценарного теста", "/UILogRecorder"),
+    ("ENTERPRISE", "Тестирование", "UILogRecorder: файл журнала действий", "-File"),
+    ("ОБА", "Диагностика", "Записывать интерактивные действия пользователя", "/LogUI"),
+    ("DESIGNER", "Конфигуратор", "Не строить индекс реорганизации в фоне", "/DisableBackgroundIndexBuild"),
+    ("DESIGNER", "Пакетный режим", "Записать код результата работы Конфигуратора в файл", "/DumpResult "),
+    ("DESIGNER", "Хранилище", "Очистить локальную БД хранилища конфигурации", "/ConfigurationRepositoryClearCache"),
+    ("DESIGNER", "Хранилище", "Очистить локальный кэш версий хранилища", "/ConfigurationRepositoryClearLocalCache"),
+    ("DESIGNER", "Хранилище", "Очистить глобальный кэш версий хранилища", "/ConfigurationRepositoryClearGlobalCache"),
 ]
+
 
 
 class LaunchParamsDialog(Gtk.Dialog):
@@ -1917,7 +1993,7 @@ class LaunchParamsDialog(Gtk.Dialog):
             transient_for=parent,
             flags=0,
         )
-        self.set_default_size(820, 620)
+        self.set_default_size(980, 760)
         self.add_button("OK", Gtk.ResponseType.OK)
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
 
@@ -1929,29 +2005,30 @@ class LaunchParamsDialog(Gtk.Dialog):
         main.pack_start(Ui.label("<b>Дополнительные параметры запуска</b>"), False, False, 0)
         main.pack_start(Ui.label(
             "<small>Параметры применяются только к выбранной базе. "
-            "Двойной щелчок по строке каталога добавляет ключ в поле ниже.</small>"
+            "Двойной щелчок по строке каталога добавляет ключ в поле ниже. "
+            "Команды DESIGNER предназначены для запуска базы через «Конфигуратор».</small>"
         ), False, False, 0)
 
         # Каталог параметров. Он не заменяет ручной ввод: пользователь может
         # выбрать типовой ключ и затем дописать его значение самостоятельно.
-        self.catalog_store = Gtk.ListStore(str, str, str)
-        for category, title, value in LAUNCH_PARAM_CATALOG:
-            self.catalog_store.append([category, title, value])
+        self.catalog_store = Gtk.ListStore(str, str, str, str)
+        for mode, category, title, value in LAUNCH_PARAM_CATALOG:
+            self.catalog_store.append([mode, category, title, value])
 
         self.catalog = Gtk.TreeView(model=self.catalog_store)
         self.catalog.set_headers_visible(True)
-        for index, title in enumerate(("Раздел", "Параметр", "Ключ")):
+        for index, title in enumerate(("Режим", "Раздел", "Параметр", "Ключ")):
             renderer = Gtk.CellRendererText()
             column = Gtk.TreeViewColumn(title, renderer, text=index)
             column.set_resizable(True)
-            if index == 1:
+            if index == 2:
                 column.set_expand(True)
             self.catalog.append_column(column)
         self.catalog.connect("row-activated", self.on_catalog_activated)
 
         catalog_sw = Gtk.ScrolledWindow()
         catalog_sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        catalog_sw.set_min_content_height(250)
+        catalog_sw.set_min_content_height(440)
         catalog_sw.add(self.catalog)
         main.pack_start(catalog_sw, True, True, 0)
 
@@ -1969,7 +2046,7 @@ class LaunchParamsDialog(Gtk.Dialog):
 
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sw.set_min_content_height(120)
+        sw.set_min_content_height(72)
         sw.add(self.text)
         main.pack_start(sw, True, True, 0)
 
@@ -1983,12 +2060,12 @@ class LaunchParamsDialog(Gtk.Dialog):
         model = tree.get_model()
         it = model.get_iter(path)
         if it:
-            self.append_param(model[it][2])
+            self.append_param(model[it][3])
 
     def on_add_selected(self, *_):
         model, it = self.catalog.get_selection().get_selected()
         if it:
-            self.append_param(model[it][2])
+            self.append_param(model[it][3])
 
     def append_param(self, value):
         buf = self.text.get_buffer()
