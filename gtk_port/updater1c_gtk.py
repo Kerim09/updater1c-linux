@@ -12410,6 +12410,171 @@ class MainWindow(Gtk.Window):
             return
         log(f"Автооткат для типа копии {backup_file} не выполняется автоматически.")
 
+
+    @staticmethod
+    def parse_extension_names_from_dumpdbcfglist(text: str) -> list:
+        """Консервативно извлекает имена расширений из /DumpDBCfgList -AllExtensions."""
+        result = []
+        seen = set()
+
+        for raw_line in (text or "").replace("\ufeff", "").splitlines():
+            line = raw_line.strip().strip('"')
+            if not line:
+                continue
+
+            candidates = [line]
+            for sep in ("=", ":"):
+                if sep in line:
+                    candidates.append(line.split(sep, 1)[1].strip().strip('"'))
+
+            for candidate in candidates:
+                name = candidate.strip()
+                if not name:
+                    continue
+                if any(ch.isspace() for ch in name):
+                    continue
+                if "/" in name or "\\" in name:
+                    continue
+                if name.startswith("-"):
+                    continue
+                if not all(ch.isalnum() or ch in "_.-" for ch in name):
+                    continue
+
+                key = name.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    result.append(name)
+
+        return result
+
+    @staticmethod
+    def is_ef_patch_name(extension_name: str) -> bool:
+        return str(extension_name or "").strip().upper().startswith("EF_")
+
+    def list_extensions_for_update(self, log, base: dict, vals: dict, release_name: str):
+        reports_dir = Path(
+            self.settings.get("reports_dir")
+            or self.settings.get("report_dir")
+            or "/mnt/DataStore/Updater1C/1c-update-reports"
+        ).expanduser()
+        reports_dir.mkdir(parents=True, exist_ok=True)
+
+        name = safe_name(base.get("name") or "base")
+        rel = safe_name(release_name)
+        out_file = reports_dir / f"{name}_00_Extensions_{rel}_{now_stamp()}.log"
+
+        extra = [
+            "/DisableStartupDialogs",
+            "/DisableStartupMessages",
+            "/DumpDBCfgList",
+            "-AllExtensions",
+            "/Out", str(out_file),
+            "-NoTruncate",
+        ]
+
+        self.run_1c_update_batch(
+            log,
+            base,
+            "DESIGNER",
+            extra,
+            timeout=vals.get("timeout_seconds", 7200),
+            hidden_xvfb=vals.get("hidden_xvfb", False),
+        )
+
+        text = ""
+        try:
+            text = out_file.read_text(encoding="utf-8-sig", errors="replace")
+        except Exception:
+            text = tail_file(out_file)
+
+        extensions = self.parse_extension_names_from_dumpdbcfglist(text)
+        log(f"Расширений обнаружено перед релизом {release_name}: {len(extensions)}")
+        for extension_name in extensions:
+            kind = "ПАТЧ EF_*" if self.is_ef_patch_name(extension_name) else "СОХРАНИТЬ"
+            log(f"  {extension_name}: {kind}")
+        log(f"Лог списка расширений: {out_file}")
+        return extensions
+
+    def remove_ef_patches_before_release(self, log, base: dict, release_name: str, vals: dict):
+        """Перед каждым /UpdateCfg удаляет только расширения, чьи имена начинаются с EF_."""
+        log("")
+        log(f"Шаг 0. Проверка и удаление патчей EF_* перед релизом {release_name}...")
+
+        before = self.list_extensions_for_update(log, base, vals, release_name)
+        patches = [name for name in before if self.is_ef_patch_name(name)]
+        ordinary_before = {name.casefold(): name for name in before if not self.is_ef_patch_name(name)}
+
+        if not patches:
+            log("Патчи EF_* не найдены. Обычные расширения не изменяются.")
+            return
+
+        reports_dir = Path(
+            self.settings.get("reports_dir")
+            or self.settings.get("report_dir")
+            or "/mnt/DataStore/Updater1C/1c-update-reports"
+        ).expanduser()
+        reports_dir.mkdir(parents=True, exist_ok=True)
+
+        for patch_name in patches:
+            if not self.is_ef_patch_name(patch_name):
+                raise RuntimeError(
+                    f"Защита удаления расширений: отказ удаления '{patch_name}', имя не соответствует EF_*."
+                )
+
+            delete_log = reports_dir / (
+                f"{safe_name(base.get('name') or 'base')}_00_DeletePatch_"
+                f"{safe_name(patch_name)}_{safe_name(release_name)}_{now_stamp()}.log"
+            )
+            log(f"Удаление патча: {patch_name}")
+
+            extra = [
+                "/DisableStartupDialogs",
+                "/DisableStartupMessages",
+                "/DeleteCfg",
+                "-Extension", patch_name,
+                "/Out", str(delete_log),
+                "-NoTruncate",
+            ]
+
+            self.run_1c_update_batch(
+                log,
+                base,
+                "DESIGNER",
+                extra,
+                timeout=vals.get("timeout_seconds", 7200),
+                hidden_xvfb=vals.get("hidden_xvfb", False),
+            )
+
+            if tail_file(delete_log).strip():
+                log(f"Хвост лога удаления {patch_name}:")
+                log(tail_file(delete_log))
+            log(f"Лог удаления патча {patch_name}: {delete_log}")
+
+        log("Повторная проверка состава расширений после удаления EF_*...")
+        after = self.list_extensions_for_update(log, base, vals, release_name)
+
+        remaining_patches = [name for name in after if self.is_ef_patch_name(name)]
+        if remaining_patches:
+            raise RuntimeError("Не удалось удалить патчи EF_*: " + ", ".join(remaining_patches))
+
+        ordinary_after = {name.casefold(): name for name in after if not self.is_ef_patch_name(name)}
+        missing_ordinary = [
+            original
+            for key, original in ordinary_before.items()
+            if key not in ordinary_after
+        ]
+        if missing_ordinary:
+            raise RuntimeError(
+                "Контроль безопасности: после удаления патчей исчезли обычные расширения: "
+                + ", ".join(missing_ordinary)
+            )
+
+        log(
+            f"Проверка патчей PASS: удалено {len(patches)} EF_*; "
+            f"обычные расширения сохранены ({len(ordinary_before)})."
+        )
+
+
     def run_update_handlers_for_base(self, log, base: dict, release_name: str, vals: dict):
         reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or "/mnt/DataStore/Updater1C/1c-update-reports").expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
@@ -12532,6 +12697,10 @@ class MainWindow(Gtk.Window):
                         rel_safe = safe_name(rel)
                         log("")
                         log(f"=== Релиз {rel} ===")
+
+                        # До применения каждого следующего релиза удаляем только патчи EF_*.
+                        # Обычные расширения конфигурации не трогаем.
+                        self.remove_ef_patches_before_release(log, base, rel, vals)
 
                         log_update_cfg = reports_dir / f"{safe_name(name)}_01_UpdateCfg_{rel_safe}_{now_stamp()}.log"
                         extra_update = [
