@@ -2584,7 +2584,18 @@ class BaseDialog(Gtk.Dialog):
         self.template = Ui.entry(self.base.get("template", ""))
         self.user = Ui.entry(self.base.get("user", ""))
 
-        self.password = Ui.entry(parent.get_base_password(base) if base and hasattr(parent, "get_base_password") else "")
+        # UPDATER1C_FIX_1_2_22_ORDER_PASSWORD
+        self._u1c_initial_password = (
+            parent.get_base_password(base)
+            if base and hasattr(parent, "get_base_password")
+            else ""
+        )
+        self._u1c_password_changed = False
+        self.password = Ui.entry(self._u1c_initial_password)
+        self.password.connect(
+            "changed",
+            lambda *_args: setattr(self, "_u1c_password_changed", True),
+        )
         self.password.set_visibility(False)
 
         if self.base.get("password_saved") or self.base.get("password_secret_id"):
@@ -5810,38 +5821,98 @@ class MainWindow(Gtk.Window):
             pass
 
     def on_move_selected_base_up(self, *_):
+        # UPDATER1C_FIX_1_2_22_ORDER_MOVE
         tree_iter = self.selected_base_iter()
-
         if tree_iter is None:
             return
 
-        previous = self.iter_previous_sibling(tree_iter)
+        model = self.base_store
+        parent = model.iter_parent(tree_iter)
 
-        if previous is None:
-            self._append_log("Перемещение вверх невозможно: строка уже первая на своем уровне.")
+        siblings = []
+        child = model.iter_children(parent)
+        while child is not None:
+            siblings.append(model.get_path(child).copy())
+            child = model.iter_next(child)
+
+        current = model.get_path(tree_iter).to_string()
+        pos = next(
+            (
+                i for i, p in enumerate(siblings)
+                if p.to_string() == current
+            ),
+            -1,
+        )
+        if pos < 0:
             return
 
-        self.base_store.move_before(tree_iter, previous)
-        self.select_iter_and_scroll(tree_iter)
+        target_pos = pos + (-1)
+        if target_pos < 0 or target_pos >= len(siblings):
+            return
+
+        target = model.get_iter(siblings[target_pos])
+        if target is None:
+            return
+
+        model.swap(tree_iter, target)
         self.save_bases_order_from_tree()
-        self._append_log("Порядок баз сохранен после перемещения вверх.")
+
+        try:
+            self.base_tree.get_selection().select_iter(tree_iter)
+        except Exception:
+            pass
+
+        try:
+            self.update_bases_status()
+        except Exception:
+            pass
 
     def on_move_selected_base_down(self, *_):
+        # UPDATER1C_FIX_1_2_22_ORDER_MOVE
         tree_iter = self.selected_base_iter()
-
         if tree_iter is None:
             return
 
-        next_iter = self.iter_next_sibling(tree_iter)
+        model = self.base_store
+        parent = model.iter_parent(tree_iter)
 
-        if next_iter is None:
-            self._append_log("Перемещение вниз невозможно: строка уже последняя на своем уровне.")
+        siblings = []
+        child = model.iter_children(parent)
+        while child is not None:
+            siblings.append(model.get_path(child).copy())
+            child = model.iter_next(child)
+
+        current = model.get_path(tree_iter).to_string()
+        pos = next(
+            (
+                i for i, p in enumerate(siblings)
+                if p.to_string() == current
+            ),
+            -1,
+        )
+        if pos < 0:
             return
 
-        self.base_store.move_after(tree_iter, next_iter)
-        self.select_iter_and_scroll(tree_iter)
+        target_pos = pos + (1)
+        if target_pos < 0 or target_pos >= len(siblings):
+            return
+
+        target = model.get_iter(siblings[target_pos])
+        if target is None:
+            return
+
+        model.swap(tree_iter, target)
         self.save_bases_order_from_tree()
-        self._append_log("Порядок баз сохранен после перемещения вниз.")
+
+        try:
+            self.base_tree.get_selection().select_iter(tree_iter)
+        except Exception:
+            pass
+
+        try:
+            self.update_bases_status()
+        except Exception:
+            pass
 
     def on_base_tree_structure_changed(self, *args):
         if getattr(self, "_loading_bases_tree", False):
@@ -5937,11 +6008,50 @@ class MainWindow(Gtk.Window):
             pass
 
     def save_bases_order_from_tree(self):
-        self.backup_config_before_reorder()
-        self.bases = self.collect_bases_from_tree()
-        self.config["bases"] = self.bases
-        save_json(self.config_path, self.config)
-        self.update_bases_status()
+        # UPDATER1C_FIX_1_2_22_ORDER_SAVE
+        if getattr(self, "_loading_bases_tree", False):
+            return
+        if getattr(self, "_saving_bases_order", False):
+            return
+
+        self._saving_bases_order = True
+        try:
+            self.backup_config_before_reorder()
+
+            new_bases = self.collect_bases_from_tree()
+            if self.bases and not new_bases:
+                raise RuntimeError(
+                    "Нельзя сохранить пустой список вместо существующих баз"
+                )
+
+            self.bases = new_bases
+            self.config["bases"] = self.bases
+            self.save_config_safe()
+
+            # Контроль именно файла, из которого список загрузится после рестарта.
+            import json
+            saved = json.loads(
+                Path(self.config_path).read_text(encoding="utf-8")
+            ).get("bases") or []
+
+            def key(items):
+                return [
+                    (
+                        str(x.get("name") or ""),
+                        str(x.get("group") or ""),
+                        str(x.get("kind") or x.get("type") or ""),
+                        str(x.get("connect") or ""),
+                    )
+                    for x in items
+                    if isinstance(x, dict)
+                ]
+
+            if key(saved) != key(self.bases):
+                raise RuntimeError(
+                    "Порядок в config.json не совпал с порядком дерева"
+                )
+        finally:
+            self._saving_bases_order = False
 
     def on_base_toggle(self, renderer, path_string):
         """Переключение галочки в дереве баз.
@@ -6143,10 +6253,26 @@ class MainWindow(Gtk.Window):
         if not (0 <= self.current_base_index < len(self.bases)):
             return
 
-        self.bases[self.current_base_index]["user"] = self.base_user.get_text()
-        self.bases[self.current_base_index]["password"] = self.base_password.get_text()
+        # UPDATER1C_FIX_1_2_22_CREDENTIALS_PAIR
+        base = self.bases[self.current_base_index]
+
+        # Пользователь хранится как одно логическое значение.
+        # Все старые алиасы обновляются и очищаются одновременно.
+        user = str(self.base_user.get_text() or "").strip()
+        base["user"] = user
+        base["login"] = user
+        base["username"] = user
+
+        # Пароль открытым текстом в config.json больше не пишем.
+        # Пустое поле = сознательное удаление сохраненного пароля.
+        password = str(self.base_password.get_text() or "")
+        if password:
+            self.set_base_password(base, password)
+        else:
+            self.clear_base_password(base)
+
         self.config["bases"] = self.bases
-        save_json(self.config_path, self.config)
+        self.save_config_safe()
 
     def current_base_dict(self):
         vals = self.selected_base_values()
@@ -7871,6 +7997,56 @@ class MainWindow(Gtk.Window):
 
         return True
 
+    def clear_base_password(self, base):
+        # UPDATER1C_FIX_1_2_22_PASSWORD_CLEAR
+        if not isinstance(base, dict):
+            return False
+
+        secret_ids = []
+
+        stored = str(base.get("password_secret_id") or "").strip()
+        if stored:
+            secret_ids.append(stored)
+
+        try:
+            calculated = str(self.base_secret_id(base) or "").strip()
+        except Exception:
+            calculated = ""
+
+        if calculated and calculated not in secret_ids:
+            secret_ids.append(calculated)
+
+        cache = getattr(self, "_base_password_runtime_cache", None)
+        if isinstance(cache, dict):
+            for secret_id in secret_ids:
+                cache.pop(secret_id, None)
+
+        try:
+            import keyring
+        except Exception:
+            keyring = None
+
+        if keyring is not None:
+            for secret_id in secret_ids:
+                try:
+                    keyring.delete_password(self.keyring_service_name(), secret_id)
+                except Exception:
+                    # Если backend не умеет delete или секрет уже отсутствует,
+                    # нейтрализуем запись пустым значением.
+                    try:
+                        keyring.set_password(
+                            self.keyring_service_name(),
+                            secret_id,
+                            "",
+                        )
+                    except Exception:
+                        pass
+
+        base["password"] = ""
+        base["password_saved"] = False
+        base["password_secret_id"] = ""
+        return True
+
     def get_base_user_text(self):
         try:
             return str(self.base_user.get_text() or "").strip()
@@ -8096,6 +8272,14 @@ class MainWindow(Gtk.Window):
             base["user"] = str(dlg.user.get_text() or "").strip()
             base["login"] = base["user"]
             base["username"] = base["user"]
+
+            # UPDATER1C_FIX_1_2_22_PASSWORD_APPLY
+            if getattr(dlg, "_u1c_password_changed", False):
+                new_password = str(dlg.password.get_text() or "")
+                if new_password:
+                    self.set_base_password(base, new_password)
+                else:
+                    self.clear_base_password(base)
 
             try:
                 base["platform_version"] = combo_text(dlg.platform) or base.get("platform_version") or "8.3"
