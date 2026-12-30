@@ -196,14 +196,14 @@ if i == 10:
             w.on_download_platform()
             until(started.is_set)
             try:
-                assert not w._platform_download_cancel.is_set()
+                assert not w._download_cancel.is_set()
                 until(lambda: cancel_button(w) is not None)
                 parts = list(home.glob('*.part'))
                 assert len(parts) == 1 and parts[0].stat().st_size > 0
                 cancel_button(w).emit('clicked')
             finally:
                 resume.set()
-            until(lambda: w._platform_download_cancel is None)
+            until(lambda: w._download_cancel is None)
             assert observed == [True] and closed.is_set()
             assert existing.read_bytes() == b'preserved'
             assert not archive.exists() and not list(home.glob('*.part'))

@@ -914,7 +914,7 @@ class Ui:
 
 
 
-def http_json_post(url: str, body: dict, timeout: int = 120, login: str = "", password: str = "") -> dict:
+def http_json_post(url: str, body: dict, timeout: int = 120, login: str = "", password: str = "", cancel=None) -> dict:
     import requests
 
     if url not in {GtkOneCUpdateApi.BASE_URL + suffix for suffix in
@@ -927,6 +927,8 @@ def http_json_post(url: str, body: dict, timeout: int = 120, login: str = "", pa
     try:
         with requests.Session() as session:
             session.trust_env = False
+            if cancel is not None:
+                cancel.bind(session)
             response = session.post(url, json=body, headers=headers,
                                     allow_redirects=False, timeout=timeout)
     except Exception as exc:
@@ -957,9 +959,10 @@ class GtkOneCUpdateApi:
     UPDATE_TYPE_WORKING = "NewConfigurationAndOrPlatform"
     UPDATE_TYPE_PROGRAM_OR_REDACTION = "NewProgramOrRedaction"
 
-    def __init__(self, login: str, password: str):
+    def __init__(self, login: str, password: str, cancel=None):
         self.login = login or ""
         self.password = password or ""
+        self.cancel = cancel
 
     def get_update_info(self, program: str, version: str, update_type: str, platform_version: str) -> dict:
         body = {
@@ -973,6 +976,7 @@ class GtkOneCUpdateApi:
             body,
             login=self.login,
             password=self.password,
+            cancel=self.cancel,
         )
 
     def check_conf_update(self, program: str, version: str, platform_version: str, allow_next_redaction: bool = False) -> dict:
@@ -993,6 +997,7 @@ class GtkOneCUpdateApi:
             body,
             login=self.login,
             password=self.password,
+            cancel=self.cancel,
         )
         return data.get("configurationUpdateDataList") or []
 
@@ -1073,8 +1078,10 @@ def update_item_filename(item: dict, url: str, fallback: str = "update.zip") -> 
 
 def download_url_to_file(url, dest, log_func, login="", password="", progress_func=None,
                          progress_label="", download_session=None, expected="", cancel_checker=None, update=None):
-    from core.onec_download_client import OneCDownloadSession, save_verified
+    from core.onec_download_client import DownloadCancel, OneCDownloadSession, save_verified
     client = download_session or OneCDownloadSession(login, password)
+    if download_session is None and isinstance(cancel_checker, DownloadCancel):
+        cancel_checker.bind(client.session)
     return save_verified(lambda: client.get(url), dest, expected=expected,
                          cancelled=cancel_checker, progress=progress_func, update=update)
 
@@ -1153,13 +1160,13 @@ def u1c_config_download_candidate_urls(item: dict, program: str, release: str, p
     return result
 
 
-def download_config_update_file_with_fallback(item: dict, program: str, release: str, primary_url: str, dest: Path, login: str, password: str, log_func, progress_func=None):
+def download_config_update_file_with_fallback(item: dict, program: str, release: str, primary_url: str, dest: Path, login: str, password: str, log_func, progress_func=None, cancel_checker=None):
     url = update_item_url(item) or primary_url
     if not url:
         raise RuntimeError("API не выдал ссылку на обновление")
     downloaded = download_url_to_file(
         url, dest, log_func, login, password, progress_func=progress_func,
-        expected=item.get("sha256") or item.get("SHA256") or "", update=item)
+        expected=item.get("sha256") or item.get("SHA256") or "", update=item, cancel_checker=cancel_checker)
     return prepare_1c_downloaded_update_file(downloaded, dest, release, log_func)
 
 
@@ -3641,6 +3648,9 @@ def download_by_releases_version_file(
     from core.onec_releases_client import OneCReleasesClient
     version = item.get("version", "")
     client = OneCReleasesClient(login, password, project_nick or releases_platform_nick(version))
+    from core.onec_download_client import DownloadCancel
+    if isinstance(cancel_checker, DownloadCancel):
+        cancel_checker.bind(client.session)
     page = item.get("versionFileUrl") or item.get("url") or ""
     if not page or not version or client._version_link(page, "version_file") != version:
         raise ValueError("Выберите опубликованный файл из списка релиза.")
@@ -3665,12 +3675,15 @@ def download_full_configuration_distribution(
     password: str,
     log_func,
     progress_func=None,
+    cancel_checker=None,
 ):
     """Находит и скачивает полный .cf-дистрибутив конфигурации."""
     from core.onec_releases_client import OneCReleasesClient
 
     project_nick = config_project_nick(program)
     client = OneCReleasesClient(login, password, project_nick)
+    if cancel_checker is not None:
+        cancel_checker.bind(client.session)
     files = client.version_files(version)
     candidates = []
     for candidate in files:
@@ -3701,6 +3714,7 @@ def download_full_configuration_distribution(
         password,
         log_func,
         progress_func=progress_func,
+        cancel_checker=cancel_checker,
         project_nick=project_nick,
     )
 
@@ -3841,19 +3855,22 @@ def archive_output_folder_name(path_value) -> str:
     return Path(name).stem
 
 
-def unpack_platform_archive(archive: Path, unpack_dir: Path, log_func=None):
-    from core.onec_download_client import validate_distribution
-    kind = validate_distribution(Path(archive))
+def unpack_platform_archive(archive: Path, unpack_dir: Path, log_func=None, *, cancel=None):
+    from core.onec_download_client import check_cancelled, validate_distribution
+    kind = validate_distribution(Path(archive), cancelled=cancel)
     target = Path(unpack_dir)
     if kind not in ("tar", "zip"):
         return None
     target.mkdir(mode=0o700, parents=True, exist_ok=False)
     if kind == "zip":
-        unpack_1c_zip_preserve_encoding(archive, target, log_func)
+        unpack_1c_zip_preserve_encoding(archive, target, log_func, cancel=cancel)
     else:
         import tarfile
         with tarfile.open(archive, "r:*") as package:
-            package.extractall(target, filter="data")
+            def checked(member, directory):
+                check_cancelled(cancel)
+                return tarfile.data_filter(member, directory)
+            package.extractall(target, filter=checked)
     return target
 
 
@@ -4272,12 +4289,13 @@ class PlatformDownloadDialog(Gtk.Dialog):
             except Exception:
                 pass
 
-        if parent is not None and getattr(parent, "_platform_download_cancel", None) is not None:
-            log("Скачивание платформы уже выполняется.")
+        if parent is not None and parent._download_cancel is not None:
+            log("Другая загрузка ещё выполняется.")
             return
-        self._cancel = cancel = threading.Event()
+        from core.onec_download_client import DownloadCancel
+        self._cancel = cancel = DownloadCancel()
         if parent is not None:
-            parent._platform_download_cancel = cancel
+            parent._download_cancel = cancel
 
         def stopped():
             if not cancel.is_set():
@@ -4359,7 +4377,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                         password,
                         log,
                         progress_func=progress,
-                        cancel_checker=cancel.is_set,
+                        cancel_checker=cancel,
                     )
 
                 except Exception as e:
@@ -4384,19 +4402,19 @@ class PlatformDownloadDialog(Gtk.Dialog):
                             progress(100, 0, 0, "Распаковка")
                             op(action="Распаковка архива", status="выполняется")
 
-                            # Распаковываем во временную папку.
-                            # Если архив после распаковки удаляем, итоговая папка будет называться точно как архив.
-                            # Если архив оставляем, добавляем _unpacked, потому файл и папка с одним именем рядом невозможны.
-                            temp_unpack_dir = archive.parent / (archive.name + "_unpack_tmp")
                             final_unpack_dir = archive.parent / archive_output_folder_name(archive)
 
                             if final_unpack_dir.exists() or final_unpack_dir.is_symlink():
                                 raise FileExistsError("Папка распаковки уже существует")
-                            result_dir = unpack_platform_archive(archive, temp_unpack_dir, log)
-                            if not result_dir:
-                                raise ValueError("Неподдерживаемый тип архива")
-                            temp_unpack_dir.rename(final_unpack_dir)
-                            if delete_after:
+                            # При отмене удаляется только распаковка данной операции.
+                            with tempfile.TemporaryDirectory(dir=archive.parent, prefix=".unpack-") as stage:
+                                result_dir = unpack_platform_archive(archive, Path(stage) / "data", log, cancel=cancel)
+                                if stopped():
+                                    return
+                                if not result_dir:
+                                    raise ValueError("Неподдерживаемый тип архива")
+                                result_dir.rename(final_unpack_dir)
+                            if delete_after and not cancel.is_set():
                                 archive.unlink()
                             log(f"Распаковано: {final_unpack_dir}")
 
@@ -4407,11 +4425,15 @@ class PlatformDownloadDialog(Gtk.Dialog):
                             op(action="Распаковка", status="пропущена")
 
                     except Exception as e:
+                        if stopped():
+                            return
                         log(f"Не удалось распаковать архив: {type(e).__name__}: {e}")
                         op(action="Распаковка", status="ошибка")
                         failed = True
                         continue
 
+                if stopped():
+                    return
                 progress(100, 0, 0, "Готово")
 
             if failed or cancel.is_set():
@@ -4422,8 +4444,8 @@ class PlatformDownloadDialog(Gtk.Dialog):
             op(step="Завершено", action="Скачивание платформы", status="готово")
 
         def finish():
-            if parent is not None and parent._platform_download_cancel is cancel:
-                parent._platform_download_cancel = None
+            if parent is not None:
+                parent._finish_download(cancel)
             return False
 
         def run():
@@ -4437,7 +4459,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                 GLib.idle_add(finish)
 
         try:
-            threading.Thread(target=run, daemon=True).start()
+            threading.Thread(target=run, daemon=True, name="updater1c-platform-download").start()
         except RuntimeError:
             finish()
             op(action="Скачивание платформы", status="ошибка")
@@ -4523,7 +4545,9 @@ class MainWindow(Gtk.Window):
         self._settings_widgets = {}
         self._active_process = None
         self._active_process_lock = threading.RLock()
-        self._platform_download_cancel = None
+        self._download_cancel = None
+        self._close_after_download = False
+        self.connect("delete-event", self._close_during_download)
         self._operation_cancel_requested = False
         self._operation_state = "idle"
 
@@ -10089,6 +10113,20 @@ class MainWindow(Gtk.Window):
 
         return []
 
+    def _close_during_download(self, *_):
+        if self._download_cancel is None:
+            return False
+        self._close_after_download = True
+        self.on_cancel_operation_real()
+        # Оставляем цикл GTK активным до удаления временного файла.
+        return True
+
+    def _finish_download(self, cancel):
+        if self._download_cancel is cancel:
+            self._download_cancel = None
+            if self._close_after_download:
+                self.close()
+
     def on_download_updates_real(self, *_):
         """Скачивает обновления конфигураций вне GTK main thread.
 
@@ -10100,9 +10138,9 @@ class MainWindow(Gtk.Window):
 
         self.switch_to_report_tab()
 
-        if getattr(self, "_download_updates_running", False):
+        if self._download_cancel is not None or getattr(self, "_download_updates_running", False):
             self._append_log(
-                "ПРОПУСК: скачивание обновлений уже выполняется."
+                "ПРОПУСК: другая загрузка ещё выполняется."
             )
             return
 
@@ -10172,6 +10210,8 @@ class MainWindow(Gtk.Window):
 
         event_queue = queue.Queue()
 
+        from core.onec_download_client import DownloadCancel, check_cancelled
+        self._download_cancel = cancel = DownloadCancel()
         self._download_updates_running = True
         self._download_operation_started = ""
 
@@ -10235,15 +10275,19 @@ class MainWindow(Gtk.Window):
             last_release = "-"
 
             try:
+                check_cancelled(cancel)
                 password = read_password()
+                check_cancelled(cancel)
                 if not password:
                     raise RuntimeError("Пароль ИТС недоступен. Проверьте учётную запись и ключницу.")
                 api = GtkOneCUpdateApi(
                     login,
                     password,
+                    cancel=cancel,
                 )
 
                 for pos, job in enumerate(jobs, 1):
+                    check_cancelled(cancel)
                     name = job["name"]
                     program = job["program"]
                     version = job["version"]
@@ -10292,6 +10336,7 @@ class MainWindow(Gtk.Window):
                             version,
                             platform_version,
                         )
+                        check_cancelled(cancel)
 
                         if not info:
                             emit_log(
@@ -10413,6 +10458,7 @@ class MainWindow(Gtk.Window):
                             upgrade_sequence,
                             program_uin,
                         )
+                        check_cancelled(cancel)
 
                         (
                             metadata_dir
@@ -10439,6 +10485,7 @@ class MainWindow(Gtk.Window):
 
                         incomplete = False
                         for n, item in enumerate(files, 1):
+                            check_cancelled(cancel)
                             release = (
                                 update_item_release_version(
                                     item,
@@ -10510,7 +10557,7 @@ class MainWindow(Gtk.Window):
                                 if dest.is_symlink():
                                     raise ValueError("Ссылка в каталоге обновлений")
                                 from core.onec_download_client import verify_update
-                                verify_update(dest, item)
+                                verify_update(dest, item, cancelled=cancel)
                             if not dest.exists():
                                 def progress_callback(
                                     percent,
@@ -10553,8 +10600,10 @@ class MainWindow(Gtk.Window):
                                     password=password,
                                     log_func=emit_log,
                                     progress_func=progress_callback,
+                                    cancel_checker=cancel,
                                 )
 
+                        check_cancelled(cancel)
                         if incomplete:
                             continue
                         emit_log(
@@ -10577,6 +10626,8 @@ class MainWindow(Gtk.Window):
                         )
 
                     except Exception as exc:
+                        if cancel.is_set():
+                            return
                         had_errors = True
 
                         emit_log(
@@ -10586,6 +10637,8 @@ class MainWindow(Gtk.Window):
                         )
 
             except Exception as exc:
+                if cancel.is_set():
+                    return
                 had_errors = True
 
                 emit_log(
@@ -10594,11 +10647,6 @@ class MainWindow(Gtk.Window):
                 )
 
             finally:
-                emit_log(
-                    "=== Скачивание обновлений "
-                    "конфигураций завершено ==="
-                )
-
                 event_queue.put(
                     (
                         "finished",
@@ -10646,7 +10694,7 @@ class MainWindow(Gtk.Window):
                     "\n".join(log_lines)
                 )
 
-            if latest_progress is not None:
+            if latest_progress is not None and not cancel.is_set():
                 self.set_download_operation_progress(
                     latest_progress["percent"],
                     latest_progress["text"],
@@ -10658,6 +10706,13 @@ class MainWindow(Gtk.Window):
 
             if finished is not None:
                 self._download_updates_running = False
+                if cancel.is_set():
+                    self._append_log("Скачивание обновлений отменено.")
+                    self.set_report_progress(0, "Отменено")
+                    self.set_current_operation(step="Остановка", status="отменено")
+                    self._finish_download(cancel)
+                    return False
+                self._append_log("=== Скачивание обновлений конфигураций завершено ===")
 
                 had_errors = bool(
                     finished.get("had_errors")
@@ -10696,12 +10751,13 @@ class MainWindow(Gtk.Window):
                         "Скачивание обновлений завершено",
                     )
 
+                self._finish_download(cancel)
                 return False
 
             return True
 
         # Ровно один GTK timer на всю операцию.
-        GLib.timeout_add(
+        timer = GLib.timeout_add(
             150,
             drain_events,
         )
@@ -10712,7 +10768,13 @@ class MainWindow(Gtk.Window):
             name="updater1c-config-download",
         )
 
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            GLib.source_remove(timer)
+            self._download_updates_running = False
+            self.set_current_operation(status="ошибка")
+            self._finish_download(cancel)
 
     def on_clear_cache_real(self, *_):
         dlg = Gtk.MessageDialog(
@@ -10805,10 +10867,12 @@ class MainWindow(Gtk.Window):
 
     def on_cancel_operation_real(self, *_):
         # Не посылаем сигнал процессу 1С, если отменяется сетевая операция.
-        download = getattr(self, "_platform_download_cancel", None)
+        download = self._download_cancel
         if download is not None:
-            download.set()
-            self._append_log("Запрошена отмена скачивания платформы.")
+            if not download.is_set():
+                download.set()
+                self._append_log("Запрошена отмена скачивания.")
+                self.set_current_operation(status="отмена…")
             return
         with self._active_process_lock:
             process = self._active_process
@@ -11479,6 +11543,9 @@ class MainWindow(Gtk.Window):
 
     def on_download_full_configuration_distribution(self, *_):
         """Скачать полный дистрибутив конфигурации (.cf), отдельно от .cfu."""
+        if self._download_cancel is not None:
+            self._append_log("Другая загрузка ещё выполняется.")
+            return
         base = self.require_current_base_dict()
         if not base:
             return
@@ -11514,6 +11581,23 @@ class MainWindow(Gtk.Window):
             f"full_{version}",
         )
 
+        from core.onec_download_client import DownloadCancel, check_cancelled
+        self._download_cancel = cancel = DownloadCancel()
+
+        def finish(downloaded, error):
+            if cancel.is_set():
+                status = "отменено"
+                self._append_log("Скачивание полного дистрибутива отменено.")
+            elif error or not downloaded:
+                status = "ошибка"
+                self._append_log(f"Ошибка загрузки полного дистрибутива ({error or 'нет файла'}).")
+            else:
+                status = "готово"
+                self._append_log(f"Полный дистрибутив скачан: {downloaded}")
+            self.set_current_operation(status=status)
+            self.set_report_progress(100 if status == "готово" else 0, status)
+            self._finish_download(cancel)
+
         def work(log):
             log(f"База: {base_name}")
             log(f"Код конфигурации: {program}")
@@ -11531,8 +11615,10 @@ class MainWindow(Gtk.Window):
                     "Загрузка полного дистрибутива",
                 )
 
+            check_cancelled(cancel)
             password = read_password()
-            downloaded = download_full_configuration_distribution(
+            check_cancelled(cancel)
+            return download_full_configuration_distribution(
                 program,
                 version,
                 destination,
@@ -11540,15 +11626,20 @@ class MainWindow(Gtk.Window):
                 password,
                 log,
                 progress_func=progress,
+                cancel_checker=cancel,
             )
-            if downloaded:
-                log(f"Полный дистрибутив скачан: {downloaded}")
-            else:
-                log("ОШИБКА: полный дистрибутив не найден или не скачан.")
 
+        def runner():
+            try:
+                path = work(lambda line: GLib.idle_add(self._append_log, line))
+            except Exception as exc:
+                GLib.idle_add(finish, None, type(exc).__name__)
+            else:
+                GLib.idle_add(finish, path, None)
+
+        self.switch_to_report_tab()
         self._download_operation_started = ""
-        GLib.idle_add(
-            self.set_download_operation_progress,
+        self.set_download_operation_progress(
             0,
             "Подготовка полного дистрибутива",
             base_name,
@@ -11556,9 +11647,15 @@ class MainWindow(Gtk.Window):
             "-",
             "Загрузка полного дистрибутива",
         )
-        self.run_in_background("Скачивание полного дистрибутива", work)
+        try:
+            threading.Thread(target=runner, daemon=True, name="updater1c-full-download").start()
+        except RuntimeError as error:
+            finish(None, type(error).__name__)
 
     def on_download_platform(self, *_):
+        if self._download_cancel is not None:
+            self._append_log("Другая загрузка ещё выполняется.")
+            return
         dlg = PlatformDownloadDialog(self)
         response = dlg.run()
         if response == Gtk.ResponseType.OK:
@@ -11689,8 +11786,8 @@ def safe_join_zip_path(root: Path, member_name: str) -> Path:
     return target
 
 
-def unpack_1c_zip_preserve_encoding(zip_path: Path, target_dir: Path, log_func=None) -> None:
-    import shutil
+def unpack_1c_zip_preserve_encoding(zip_path: Path, target_dir: Path, log_func=None, *, cancel=None) -> None:
+    from core.onec_download_client import check_cancelled
     import zipfile
 
     zip_path = Path(zip_path)
@@ -11703,6 +11800,7 @@ def unpack_1c_zip_preserve_encoding(zip_path: Path, target_dir: Path, log_func=N
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
+            check_cancelled(cancel)
             member_name = decode_1c_zip_member_name(info)
             target = safe_join_zip_path(target_dir, member_name)
 
@@ -11713,7 +11811,9 @@ def unpack_1c_zip_preserve_encoding(zip_path: Path, target_dir: Path, log_func=N
             target.parent.mkdir(parents=True, exist_ok=True)
 
             with zf.open(info, "r") as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+                while chunk := src.read(1024 * 1024):
+                    check_cancelled(cancel)
+                    dst.write(chunk)
 
     if log_func:
         log_func("ZIP 1С распакован. Русские имена восстановлены.")

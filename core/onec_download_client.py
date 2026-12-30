@@ -4,7 +4,67 @@ from __future__ import annotations
 
 import base64
 import re
+import socket
+import threading
+import weakref
 from urllib.parse import parse_qs, urljoin, urlparse
+
+
+def check_cancelled(cancelled):
+    if cancelled and cancelled():
+        raise RuntimeError("Загрузка отменена") from None
+
+
+class DownloadCancel(threading.Event):
+    """Сигнал одной очереди. Закрывает чтение только её собственных соединений."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._sockets = weakref.WeakSet()
+
+    def __call__(self):
+        return self.is_set()
+
+    def set(self):
+        with self._lock:
+            if self.is_set():
+                return
+            super().set()
+            for sock in list(self._sockets):
+                try:
+                    # close() ответа из GTK мог бы ждать блокировки читателя.
+                    # shutdown будит читателя, сам ответ закрывает рабочий поток.
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def bind(self, session):
+        """Подключается к новой приватной requests.Session до первого запроса."""
+        check_cancelled(self)
+        manager = session.get_adapter("https://").poolmanager
+        pool = manager.pool_classes_by_scheme["https"]
+        cancel = self
+
+        class Connection(pool.ConnectionCls):
+            def connect(self):
+                check_cancelled(cancel)
+                super().connect()
+                with cancel._lock:
+                    if cancel.is_set():
+                        self.close()
+                        check_cancelled(cancel)
+                    cancel._sockets.add(self.sock)
+
+            def request(self, *args, **kwargs):
+                check_cancelled(cancel)
+                return super().request(*args, **kwargs)
+
+        class Pool(pool):
+            ConnectionCls = Connection
+
+        # У urllib3 словарь по умолчанию общий для всех менеджеров процесса.
+        manager.pool_classes_by_scheme = {**manager.pool_classes_by_scheme, "https": Pool}
 
 
 class OneCDownloadSession:
@@ -218,7 +278,7 @@ def _check_path(name):
         raise RuntimeError("Небезопасный путь в архиве")
 
 
-def validate_distribution(path, filename=None):
+def validate_distribution(path, filename=None, *, cancelled=None):
     """Проверяем целостность контейнера до передачи обновлятору."""
     import tarfile
     import zipfile
@@ -237,19 +297,23 @@ def validate_distribution(path, filename=None):
                 if not archive.infolist():
                     raise RuntimeError("Пустой архив")
                 for entry in archive.infolist():
+                    check_cancelled(cancelled)
                     _check_path(entry.filename)
                     if stat.S_ISLNK(entry.external_attr >> 16):
                         raise RuntimeError("Ссылка в архиве")
                     limit -= entry.file_size
                     if limit < 0:
                         raise RuntimeError("Недостаточно места для распаковки")
-                if archive.testzip() is not None:
-                    raise RuntimeError("Неверная CRC архива")
+                    # ZipExtFile проверяет CRC при чтении до конца.
+                    with archive.open(entry) as stream:
+                        while stream.read(1024 * 1024):
+                            check_cancelled(cancelled)
             return "zip"
         if name.endswith((".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
             count = 0
             with tarfile.open(path, "r:*") as archive:
                 for entry in archive:
+                    check_cancelled(cancelled)
                     _check_path(entry.name)
                     if entry.isdir():
                         continue
@@ -260,14 +324,14 @@ def validate_distribution(path, filename=None):
                         raise RuntimeError("Недостаточно места для распаковки")
                     with archive.extractfile(entry) as stream:
                         while stream.read(1024 * 1024):
-                            pass
+                            check_cancelled(cancelled)
                     count += 1
             if count:
                 if start.startswith(b"\x1f\x8b"):
                     import gzip
                     with gzip.open(path) as stream:
                         while stream.read(1024 * 1024):
-                            pass
+                            check_cancelled(cancelled)
                 return "tar"
     except (EOFError, tarfile.TarError, zipfile.BadZipFile, OSError):
         raise RuntimeError("Повреждён архив дистрибутива") from None
@@ -285,13 +349,13 @@ def validate_distribution(path, filename=None):
     raise RuntimeError("Неизвестный формат или неполный файл дистрибутива")
 
 
-def verify_update(path, item, *, transferred=False):
+def verify_update(path, item, *, transferred=False, cancelled=None):
     """У 1С size измеряет передачу, а hashSum принадлежит CFU внутри ZIP."""
     import hashlib
     import zipfile
 
     name = str(item.get("updateFileName") or item.get("fileName") or path.name)
-    kind = validate_distribution(path, name)
+    kind = validate_distribution(path, name, cancelled=cancelled)
     if transferred and item.get("size") is not None:
         if not str(item["size"]).isdigit() or int(item["size"]) != path.stat().st_size:
             raise RuntimeError("Размер обновления не совпал с данными сервиса 1С")
@@ -310,6 +374,7 @@ def verify_update(path, item, *, transferred=False):
             raise RuntimeError("Неизвестный формат hashSum от 1С")
         digest = hashlib.md5(usedforsecurity=False)
         while chunk := stream.read(1024 * 1024):
+            check_cancelled(cancelled)
             digest.update(chunk)
         if digest.digest() != expected:
             raise RuntimeError("Не совпадает контрольная сумма файла обновления 1С")
@@ -335,6 +400,7 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None, up
     import tempfile
     import time
 
+    check_cancelled(cancelled)
     dest = Path(dest)
     if dest.is_symlink() or dest.parent.resolve() != dest.parent.absolute():
         raise ValueError("Недопустимая ссылка в пути назначения")
@@ -347,17 +413,19 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None, up
             digest = hashlib.new(algorithm)
             with dest.open("rb") as stream:
                 while chunk := stream.read(1024 * 1024):
+                    check_cancelled(cancelled)
                     digest.update(chunk)
             if digest.hexdigest() == expected.lower():
-                validate_distribution(dest)
+                validate_distribution(dest, cancelled=cancelled)
+                check_cancelled(cancelled)
                 return dest
         raise FileExistsError("Файл уже существует, совпадение не подтверждено")
     for attempt in range(2):
         response = temp = None
         try:
-            if cancelled and cancelled():
-                raise RuntimeError("Загрузка отменена")
+            check_cancelled(cancelled)
             response = fetch()
+            check_cancelled(cancelled)
             status = response.status_code
             if status != 200:
                 if status in (500, 502, 503, 504) and not attempt:
@@ -375,15 +443,16 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None, up
             with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as out:
                 temp = Path(out.name)
                 for chunk in response.iter_content(chunk_size=256 * 1024):
-                    if cancelled and cancelled():
-                        raise RuntimeError("Загрузка отменена")
+                    check_cancelled(cancelled)
                     out.write(chunk)
                     digest.update(chunk)
                     size += len(chunk)
                     if progress:
                         progress(min(99, size * 100 // length) if length else 0, size, length, "Загрузка")
+                    check_cancelled(cancelled)
                 out.flush()
                 os.fsync(out.fileno())
+            check_cancelled(cancelled)
             if length and size != length:
                 if attempt:
                     raise RuntimeError("Обрыв передачи файла")
@@ -391,33 +460,38 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None, up
             if expected and digest.hexdigest() != expected.lower():
                 raise RuntimeError(f"Не совпадает SHA-{digest.digest_size * 8} дистрибутива")
             if update is not None:
-                verify_update(temp, update, transferred=True)
+                verify_update(temp, update, transferred=True, cancelled=cancelled)
             else:
-                validate_distribution(temp, dest.name)
-            if cancelled and cancelled():
-                raise RuntimeError("Загрузка отменена")
+                validate_distribution(temp, dest.name, cancelled=cancelled)
+            check_cancelled(cancelled)
             # Публикуем только готовый файл. Жёсткая ссылка не заменит
             # пользовательский файл, созданный параллельно во время передачи.
             with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".verified-") as folder:
                 ready = Path(folder) / dest.name
                 os.replace(temp, ready)
                 temp = None
+                check_cancelled(cancelled)
                 os.link(ready, dest)
             return dest
         except (TimeoutError, ConnectionError) as error:
+            check_cancelled(cancelled)
             if attempt:
                 raise RuntimeError(f"Передача файла: {type(error).__name__}") from None
         except (RuntimeError, OSError) as error:
+            check_cancelled(cancelled)
             if type(error).__module__.startswith("requests."):
                 if not attempt:
                     continue
                 raise RuntimeError(f"Передача файла: {type(error).__name__}") from None
             raise
         except Exception as error:
+            check_cancelled(cancelled)
             if attempt:
                 raise RuntimeError(f"Передача файла: {type(error).__name__}") from None
         finally:
-            if response is not None:
-                response.close()
-            if temp is not None:
-                temp.unlink(missing_ok=True)
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
