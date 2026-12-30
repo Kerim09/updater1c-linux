@@ -10,7 +10,9 @@ class LaunchParamsCatalog120Tests(unittest.TestCase):
         cls.text = SOURCE.read_text(encoding="utf-8")
 
     def test_layout_is_catalog_first(self):
-        self.assertIn("self.set_default_size(980, 760)", self.text)
+        self.assertIn("box = _dialog_area(self, 980, 760)", self.text)
+        self.assertIn("height = min(height, max(240, bounds.height - 96))", self.text)
+        self.assertIn("dialog.set_default_size(width, height)", self.text)
         self.assertIn("catalog_sw.set_min_content_height(440)", self.text)
         self.assertIn("sw.set_min_content_height(72)", self.text)
 

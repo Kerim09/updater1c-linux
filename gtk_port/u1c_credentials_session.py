@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import hashlib
+import fcntl
+import secrets
+import tempfile
+from contextlib import contextmanager
 import os
 import re
 from pathlib import Path
@@ -13,7 +17,7 @@ from typing import Any
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib
-from u1c_secret_service import clear_service as secret_clear
+from u1c_secret_service import clear_service as secret_clear, erase_accounts
 from u1c_secret_service import clear_keyring as _python_keyring_clear
 from u1c_secret_service import lookup as secret_lookup
 from u1c_secret_service import persistent_collection as _shared_persistent_collection
@@ -292,56 +296,146 @@ def _store_base(
 
 
 
-def read_its_secret() -> str:
-    """Читаем один секрет до запроса к порталу. Никаких попыток входа по очереди."""
-    for account in (_stable_its_secret_id(None), ITS_ACCOUNT, "updater1c-linux:its-password"):
+def _legacy_slots():
+    return (_stable_its_secret_id(None), ITS_ACCOUNT, "updater1c-linux:its-password")
+
+
+def _owner(settings):
+    return str(settings.get("its_legacy_login", settings.get("its_secret_login",
+               settings.get("its_login") if settings.get("its_password_saved") else "")) or "").strip()
+
+
+def _index(login):
+    # Файл содержит только номер поколения или запрет чтения. Запись отдельно
+    # от модели нужна, чтобы старая копия настроек не вернула удалённый пароль.
+    key = hashlib.sha256(login.encode("utf-8")).hexdigest()
+    return Path.home() / ".config" / "updater1c-linux" / ("its-" + key + ".ref")
+
+
+def _generation(path):
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError):
+        return "disabled"
+    return value if re.fullmatch("[0-9a-f]{32}", value) else "disabled"
+
+
+def _set_generation(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="ascii") as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def _changing(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _slot(path, generation):
+    return path.stem + ":" + generation
+
+
+def read_its_secret(settings=None) -> str:
+    """Выбираем один пароль локально, без перебора на сервере."""
+    slots = _legacy_slots()
+    if settings is not None:
+        login = str(settings.get("its_login") or "").strip()
+        if not login:
+            return ""
+        path = _index(login)
+        generation = _generation(path)
+        if generation == "disabled":
+            return ""
+        if generation:
+            slots = (_slot(path, generation),)
+        elif _owner(settings) != login:
+            return ""
+    for account in slots:
         value = _secret_tool_lookup(account)
-        # Старые сборки сохраняли результат декодирования с потерей данных.
         if value and "\ufffd" not in value:
+            # За время диалога разблокировки запись могла быть удалена.
+            if settings is not None and _generation(path) != generation:
+                return ""
             return value
     return ""
 
 
 def _lookup_its(window: Any) -> str:
-    cached = getattr(window, "_its_password_runtime_cache", "")
-    if cached and "\ufffd" not in cached:
-        return cached
-    if window.settings.get("its_secret_login", window.settings.get("its_login")) != window.settings.get("its_login"):
+    settings = window.settings
+    login = str(settings.get("its_login") or "").strip()
+    if not login or (settings.get("its_secret_login", login) != login
+                     and not _generation(_index(login))):
         return ""
-    value = read_its_secret()
-    if value:
-        window._its_password_runtime_cache = value
-        window.settings["its_password_saved"] = True
-    return value
+    return read_its_secret(dict(settings))
 
 
-def _store_its(
-    window: Any,
-    password: str,
-) -> bool:
-    stable = _stable_its_secret_id(window)
+def _update_its(settings, password):
+    """Новая запись не заменяет чужой секрет и не зависит от старых слотов."""
+    login = str(settings.get("its_login") or "").strip()
+    if not login or "\ufffd" in password:
+        return False
+    path = _index(login)
+    try:
+        with _changing(path):
+            old = _generation(path)
+            previous = [_slot(path, old)] if old and old != "disabled" else []
+            if old == "disabled":
+                pending = path.read_text(encoding="ascii")
+                if re.fullmatch("disabled:[0-9a-f]{32}", pending):
+                    previous.append(_slot(path, pending.split(":")[1]))
+            if not password:
+                # Блокируем чтение даже при недоступном кошельке. Не подтверждаем
+                # удаление в самом кошельке, пока провайдер не ответил.
+                if _owner(settings) == login:
+                    previous.extend(_legacy_slots())
+                if old != "disabled" and old:
+                    _set_generation(path, "disabled:" + old)
+                elif not old:
+                    _set_generation(path, "disabled")
+                done = erase_accounts(previous)
+                if done:
+                    _set_generation(path, "disabled")
+                return done
+            generation = secrets.token_hex(16)
+            slot = _slot(path, generation)
+            if not _secret_tool_store(slot, password, "Обновлятор 1С — пароль ИТС"):
+                return False
+            try:
+                _set_generation(path, generation)
+            except OSError:
+                erase_accounts([slot])
+                raise
+            if previous:
+                erase_accounts(previous)
+            return True
+    except (OSError, UnicodeError):
+        return False
 
-    window._its_password_runtime_cache = password
 
-    stored = _secret_tool_store(
-        stable,
-        password,
-        "Обновлятор 1С — пароль ИТС",
-    )
-
-    if stored:
-        _secret_tool_store(
-            ITS_ACCOUNT,
-            password,
-            "Обновлятор 1С — пароль ИТС",
-        )
-
-    if stored:
-        window.settings["its_password_saved"] = True
-        window.settings["its_secret_login"] = window.settings.get("its_login", "")
-
-    return stored
-
+def _store_its(window: Any, password: str) -> bool:
+    window._its_password_runtime_cache = ""
+    if not password or not _update_its(window.settings, password):
+        return False
+    window.settings.setdefault("its_legacy_login", _owner(window.settings))
+    window.settings["its_password_saved"] = True
+    window.settings["its_secret_login"] = window.settings["its_login"]
+    return True
 
 
 def install(main_window_class: Any) -> None:
@@ -559,52 +653,33 @@ def install(main_window_class: Any) -> None:
         return result
 
     def get_its_password_for_update(self, *, cached_only=False):
-        try:
-            typed = str(self.its_password_entry.get_text() or "")
+        # Никогда не используем кэш старой модели или несохранённый новый логин.
+        login = str(self.settings.get("its_login") or "").strip()
+        if not login or getattr(self, "_its_busy", False):
+            return ""
+        if hasattr(self, "its_login_entry") and self.its_login_entry.get_text().strip() != login:
+            return ""
+        if hasattr(self, "its_password_entry"):
+            typed = self.its_password_entry.get_text()
             if typed:
-                self._its_password_runtime_cache = typed
                 return typed
-        except Exception:
-            pass
+        return "" if cached_only else _lookup_its(self)
 
-        if cached_only:
-            return getattr(self, "_its_password_runtime_cache", "")
-        return _lookup_its(self)
-
-    def save_its_settings_to_store(self):
-        login = (
-            self.its_login_entry.get_text().strip()
-            if hasattr(self, "its_login_entry")
-            else str(self.settings.get("its_login") or "")
-        )
-        typed_password = (
-            str(self.its_password_entry.get_text() or "")
-            if hasattr(self, "its_password_entry")
-            else ""
-        )
-
+    def save_its_settings_to_store(self, *, cleared=False):
+        login = (self.its_login_entry.get_text() if hasattr(self, "its_login_entry")
+                 else str(self.settings.get("its_login") or "")).strip()
         previous = str(self.settings.get("its_login") or "").strip()
-        if previous != login:
-            self._its_password_runtime_cache = ""
-            if previous and not typed_password:
-                self.settings["its_secret_login"] = self.settings.get("its_secret_login", previous)
+        self.settings.setdefault("its_legacy_login", _owner(self.settings))
+        self._its_password_runtime_cache = ""
         self.settings["its_login"] = login
-
-        saved = True
-        self.settings["its_password"] = ""
-        if typed_password:
-            saved = _store_its(self, typed_password)
-            try:
-                self.its_password_entry.set_text("")
-                if saved:
-                    self.its_password_entry.set_placeholder_text(
-                        "Пароль сохранён в системном хранилище"
-                    )
-            except Exception:
-                pass
-
+        self.settings.pop("its_password", None)
+        if login != previous and self.settings.get("its_secret_login") != login:
+            self.settings["its_password_saved"] = False
+            self.settings.setdefault("its_secret_login", previous)
+        if cleared:
+            self.settings["its_password_saved"] = False
         self.config["settings"] = self.settings
-        return self.save_config_safe() and saved
+        return self.save_config_safe()
 
     def patched_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)

@@ -221,7 +221,15 @@ class Integrity(unittest.TestCase):
     def test_editions_and_case_sensitive_paths(self):
         self.assertEqual("Enterprise20", identify("УправлениеПредприятием", "2.5.27.52").api)
         self.assertEqual("DocMngCorp", identify("ДокументооборотКорп", "2.1.37.5").api)
-        self.assertFalse(identify("ДокументооборотКОРП", "3.0.21.3").api)
+        # Подтверждено разными templatePath одного API в настоящих цепочках.
+        self.assertEqual("DocMngCorp", identify("ДокументооборотКОРП", "3.0.21.3").api)
+        self.assertFalse(identify("ДокументооборотКОРП", "3.1.1.15"))
+        self.assertEqual("DocMngCorp3", storage_folder("DocMngCorp", "3.0.21.3"))
+        self.assertEqual("DocMngCorp", storage_folder("DocMngCorp", "2.1.38.11"))
+        with self.assertRaises(ValueError):
+            storage_folder("DocMngCorp", "")
+        self.assertEqual("ContractsProf", storage_folder("Contracts"))
+        self.assertEqual("Contracts", identify("Договоры", "1.0.7.1").api)
         self.assertEqual("SmallBusiness", identify("УправлениеНебольшойФирмой", "3.0.15.111").api)
         self.assertEqual("smallbusiness", storage_folder("SmallBusiness"))
         for folder in ("HRM", "hrm", "AccountingCorp", "AccountingCORP"):

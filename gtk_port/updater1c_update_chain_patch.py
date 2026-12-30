@@ -367,7 +367,7 @@ def install(ns):
         result.sort(key=lambda s: version_key(_step_release(s)))
         return result
 
-    def _scan_all_downloaded_steps(settings, program, log_func=None):
+    def _scan_all_downloaded_steps(settings, program, current_version, log_func=None):
         result = []
         used = set()
 
@@ -375,7 +375,7 @@ def install(ns):
             return result
 
         try:
-            root = update_program_dir(settings, program)
+            root = update_program_dir(settings, program, version=current_version)
         except Exception:
             return result
 
@@ -497,7 +497,7 @@ def install(ns):
                 if log_func:
                     log_func(f"Штатный поиск обновлений не сработал: {type(e).__name__}: {e}")
 
-        scanned_steps = _scan_all_downloaded_steps(settings, program, log_func)
+        scanned_steps = _scan_all_downloaded_steps(settings, program, current_version, log_func)
         all_steps = _merge_steps(original_steps, scanned_steps)
 
         current_version = _norm_version(current_version)

@@ -93,5 +93,37 @@ assert path.read_bytes() == raw and raw.count(b'Extra=keep') == 3
 assert len(sync._pairs(sync._read_document(path), path)) == len(w.bases)
 assert w.bases == json.loads(config.read_bytes())['bases']
 print('CYCLE_OK', i, marks(), repr(w.bases[0]['platform_version']), w.bases[0]['group'], flush=True)
+if i == 10:
+    from updater1c_gtk import APP_VERSION, LaunchParamsDialog
+    assert APP_VERSION == (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+    params = LaunchParamsDialog(w)
+    params.show_all()
+    flush()
+    display = w.get_display()
+    area = (display.get_primary_monitor() or display.get_monitor(0)).get_workarea()
+    assert params.get_size()[0] <= area.width and params.get_size()[1] <= area.height
+    params.destroy()
+    # После перемещения, редактирования и перезапуска проверяем обработчики
+    # вплоть до создания процесса. Платформа в этом тесте не нужна.
+    select('0:0:0')
+    def check_launch(action, expected):
+        w._last_launch_guard = {}
+        args = ['1cv8', expected]
+        with patch.object(w, 'build_1c_launch_args', return_value=args) as build, \
+                patch('subprocess.Popen') as launch:
+            action()
+            build.assert_called_once_with(expected)
+            launch.assert_called_once()
+            assert launch.call_args.args[0] == args
+    for label, mode in [('Запустить', 'ENTERPRISE'), ('Конфигуратор', 'DESIGNER')]:
+        check_launch(lambda: w._base_action_buttons[label].emit('clicked'), mode)
+        menus = []
+        with patch.object(Gtk.Menu, 'popup_at_pointer', lambda menu, *_: menus.append(menu)):
+            w.show_base_context_menu(None)
+        item = next(item for item in menus[0].get_children() if item.get_label() == label)
+        check_launch(item.activate, mode)
+        menus[0].destroy()
+    check_launch(lambda: w.base_tree.row_activated(
+        Gtk.TreePath.new_from_string('0:0:0'), w.base_tree.get_column(1)), 'ENTERPRISE')
 GLib.idle_add(w.close)
 Gtk.main()

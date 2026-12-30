@@ -1,10 +1,11 @@
 Обновлятор 1С Linux
-Текущий релиз: 1.2.24-test.2
-Статус TEST
+Текущий релиз: 1.2.24-rc.1
+Статус RC
 
 Файлы исходного архива
 .gitattributes
 .gitignore
+ASSETS.md
 CHANGELOG.md
 P0_P1_CHANGELOG.md
 P0_P1_WORK_PLAN.md
@@ -30,6 +31,7 @@ RELEASE_NOTES_v1.2.19.md
 RELEASE_NOTES_v1.2.20.md
 RELEASE_NOTES_v1.2.21.md
 RELEASE_NOTES_v1.2.22.md
+RELEASE_NOTES_v1.2.24-rc.1.md
 RELEASE_NOTES_v1.2.24-test.1.md
 RELEASE_NOTES_v1.2.24-test.2.md
 VERSION
@@ -78,6 +80,7 @@ tests/test_onec_releases_client.py
 tests/test_p0_p1_interface.py
 tests/test_platform_policy.py
 tests/test_portal_flow.py
+tests/test_rc_credentials.py
 tests/test_release_1_2_12_gtk_plugins.py
 tests/test_release_1_2_13_batch_check.py
 tests/test_release_1_2_18_platform_resolver.py
@@ -85,6 +88,7 @@ tests/test_release_1_2_19_launch_params_catalog.py
 tests/test_release_1_2_20_launch_params_catalog.py
 tests/test_release_1_2_21_patch_cleanup.py
 tests/test_release_1_2_22_order_password.py
+tests/test_release_metadata.py
 tests/test_runtime_install.py
 tests/test_secret_service_backends.py
 tests/test_update_patch_cleanup.py

@@ -28,14 +28,14 @@ PRODUCTS = {
     ("ДокументооборотКорп", "2.1"):
         Product("Документооборот КОРП", "DocMngCorp", "DocMngCorp", "DocMngCorp"),
     ("ДокументооборотКОРП", "3.0"):
-        Product("Документооборот КОРП", "DocMngCorp3", catalog="DocMngCorp30"),
+        Product("Документооборот КОРП", "DocMngCorp3", "DocMngCorp", "DocMngCorp30"),
     ("УправлениеПредприятием", "2.5"):
         Product("ERP Управление предприятием", "Enterprise20", "Enterprise20", "EnterpriseERP20"),
     ("Архив", "1.0"):
         Product("Архив", "Archive", "Archive", "Archive"),
     ("КомплекснаяАвтоматизация", "2.5"):
         Product("Комплексная автоматизация", "ARAutomation20", catalog="ARAutomation20"),
-    ("Договоры", "1.0"): Product("Договоры ПРОФ", "ContractsProf", catalog="Contracts"),
+    ("Договоры", "1.0"): Product("Договоры ПРОФ", "ContractsProf", "Contracts", "Contracts"),
     ("КонвертацияДанныхРедакция21", "2.1"): Product("Конвертация данных", "Conversion", catalog="Conversion"),
     ("БиблиотекаИнтеграцииС1СДокументооборотом", "1.1"):
         Product("Библиотека интеграции с 1С Документооборотом", "DMIL", catalog="DMIL"),
@@ -48,7 +48,11 @@ for edition in ("2.3", "3.1", "3.2"):
     PRODUCTS["БиблиотекаСтандартныхПодсистем", edition] = Product(
         "Библиотека стандартных подсистем", "SSL", catalog="SSL" + edition.replace(".", ""))
 
-BY_API = {entry.api: entry for entry in PRODUCTS.values() if entry.api}
+# Одному коду обновления могут соответствовать разные каталоги по редакциям.
+BY_EDITION = {(product.api, edition): product
+              for (_, edition), product in PRODUCTS.items() if product.api}
+BY_API = {key: value for (key, _), value in BY_EDITION.items()
+          if sum(code == key for code, _ in BY_EDITION) == 1}
 
 
 def identify(name, version):
@@ -58,6 +62,11 @@ def identify(name, version):
     return PRODUCTS.get((str(name or "").strip(), ".".join(parts[:2])))
 
 
-def storage_folder(program):
+def storage_folder(program, version=""):
     product = BY_API.get(program)
+    if not product and any(code == program for code, _ in BY_EDITION):
+        edition = ".".join(str(version).replace("_", ".").split(".")[:2])
+        product = BY_EDITION.get((program, edition))
+        if not product:
+            raise ValueError("Для выбора папки обновлений укажите подтверждённую редакцию.")
     return product.folder if product else program

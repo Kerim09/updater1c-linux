@@ -217,7 +217,7 @@ def _keyring_attributes(account):
     return [{"service": service, "username": account} for service in LEGACY_SERVICES]
 
 
-def _clear_attributes(sets):
+def _clear_attributes(sets, *, accept_empty=False):
     try:
         collections = _collections()
     except Exception:
@@ -236,7 +236,7 @@ def _clear_attributes(sets):
                     changed = True
             except Exception:
                 failed = True
-    return changed and not failed
+    return (changed or accept_empty) and not failed
 
 
 def clear_keyring(account: str) -> bool:
@@ -277,3 +277,16 @@ def clear_service(account: str, attributes=None, legacy_attributes: Iterable[dic
 def clear(account: str, attributes=None, legacy_attributes: Iterable[dict] = ()) -> bool:
     results = [clear_service(account, attributes, legacy_attributes), clear_keyring(account)]
     return any(results)
+
+def erase_accounts(accounts):
+    """Удалить все совпадения двух форматов, различая отсутствие и ошибку."""
+    attrs = []
+    for account in accounts:
+        attrs.extend(_attribute_sets(account))
+        attrs.extend(_keyring_attributes(account))
+    if not attrs:
+        return True
+    result = _clear_attributes(attrs, accept_empty=True)
+    if result is not None:
+        return result
+    return all([clear(account) for account in accounts])

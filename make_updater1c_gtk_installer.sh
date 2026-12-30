@@ -23,7 +23,7 @@ def git(*args):
 commit = git("rev-parse", "--verify", "HEAD").decode().strip()
 files = git("ls-tree", "-r", "--name-only", commit).decode().splitlines()
 if git("diff", "--name-only", commit, "--", "VERSION", "core", "gtk_port", "packaging",
-       "assets", "make_updater1c_gtk_installer.sh", "README.md", "PROJECT_MANIFEST.txt"):
+       "assets", "make_updater1c_gtk_installer.sh", "README.md", "PROJECT_MANIFEST.txt", "CHANGELOG.md", "RELEASE_NOTES*.md", "ASSETS.md"):
     raise SystemExit("Зафиксируйте изменения перед сборкой")
 
 
@@ -100,6 +100,15 @@ def store(name, data, mode=0o644):
 
 app = "opt/updater1c-linux/"
 desktop = "io.github.kerim.updater1clinux.desktop"
+readme = read("README.md").decode()
+current = next((line for line in read("CHANGELOG.md").decode().splitlines()
+                if line.startswith("## ")), "")
+if (not current.startswith("## " + version + " ") or
+        not read(notes).decode().startswith("# Updater1C Linux " + version + "\n") or
+        "**" + version + "**" not in readme.splitlines()[2] or notes not in readme or
+        project + ".run" not in readme or
+        "X-Updater1C-Version=" + version not in read("packaging/linux/" + desktop).decode().splitlines()):
+    raise SystemExit("Сверьте номер версии в документации и системном ярлыке")
 payload = {}
 for path, (blob, mode) in source.items():
     if re.fullmatch(r"(core|gtk_port)/[A-Za-z0-9_]+\.py", path):
@@ -114,6 +123,7 @@ payload["usr/share/icons/hicolor/256x256/apps/updater1c-linux.png"] = read("asse
 packed = make_archive(payload)
 digest = hashlib.sha256(packed).hexdigest()
 header = f'''#!/usr/bin/env bash
+# Updater1C Linux {version}
 set -eu
 exec /usr/bin/python3 -I -B - "$0" {digest} "$@" <<'INSTALL_PY'
 {read("packaging/linux/runtime_transaction.py").decode()}

@@ -999,18 +999,27 @@ class GtkOneCUpdateApi:
 
 def _password_reader(window):
     """В GTK читаем только поля окна. К ключнице обращается фоновая задача."""
-    cached = window.get_its_password_for_update(cached_only=True)
-    login = window.settings.get("its_login")
-    linked = window.settings.get("its_secret_login", login)
-    return lambda: cached or (gtk_get_its_password({}) if login and linked == login else "")
+    settings = dict(window.settings)
+    login = str(settings.get("its_login") or "").strip()
+    if getattr(window, "_its_busy", False) or (
+            hasattr(window, "its_login_entry") and window.its_login_entry.get_text().strip() != login):
+        return lambda: ""
+    from u1c_credentials_session import _generation, _index
+    path = _index(login)
+    generation = _generation(path)
+    typed = window.get_its_password_for_update(cached_only=True)
+
+    def read():
+        if not login or generation != _generation(path):
+            return ""
+        return typed or gtk_get_its_password(settings)
+    return read
 
 
 def gtk_get_its_password(settings: dict) -> str:
-    # Пароли не читаются из config.json/settings.json. Основное окно получает
-    # секрет через u1c_credentials_session после запуска приложения.
     try:
         from u1c_credentials_session import read_its_secret
-        return read_its_secret()
+        return read_its_secret(settings)
     except Exception:
         return ""
 
@@ -1441,7 +1450,7 @@ def unpack_update_archives_in_folder(folder: Path, log_func=None) -> None:
 
 
 def find_downloaded_update_steps(settings: dict, program: str, current_version: str = "", log_func=None):
-    root = update_program_dir(settings, program)
+    root = update_program_dir(settings, program, version=current_version)
     if not root.exists():
         return []
 
@@ -1528,6 +1537,21 @@ def find_downloaded_update_steps(settings: dict, program: str, current_version: 
     return result
 
 
+
+
+def _dialog_area(dialog, width, height):
+    monitor = dialog.get_display().get_primary_monitor() or dialog.get_display().get_monitor(0)
+    bounds = monitor.get_workarea() if monitor else None
+    if bounds is not None:
+        width = min(width, max(320, bounds.width - 48))
+        height = min(height, max(240, bounds.height - 96))
+    dialog.set_default_size(width, height)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    dialog.get_content_area().pack_start(scroll, True, True, 0)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    scroll.add(body)
+    return body
 
 
 class PlatformVersionSelectDialog(Gtk.Dialog):
@@ -1812,11 +1836,10 @@ class LaunchParamsDialog(Gtk.Dialog):
             transient_for=parent,
             flags=0,
         )
-        self.set_default_size(980, 760)
         self.add_button("OK", Gtk.ResponseType.OK)
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
 
-        box = self.get_content_area()
+        box = _dialog_area(self, 980, 760)
         main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         main.set_border_width(12)
         box.add(main)
@@ -1907,14 +1930,21 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
     """GTK-выбор шаблона 1С по логике старого TemplateSelectDialog."""
 
     def __init__(self, parent=None):
-        super().__init__(title="Выбор шаблона 1С", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
-        self.set_default_size(900, 560)
+        super().__init__(title="Выбор шаблона 1С", transient_for=parent, modal=True)
+        monitor = self.get_display().get_primary_monitor() or self.get_display().get_monitor(0)
+        area = monitor.get_workarea() if monitor else None
+        self.set_default_size(min(900, area.width - 48) if area else 900,
+                              min(560, area.height - 96) if area else 560)
 
         self.selected_template = ""
         self.selected_template_kind = ""
         self.selected_template_name = ""
         self.selected_template_version = ""
         self.extra_roots = []
+        self._template_request = 0
+        self._template_closed = False
+        self._configured_root = (getattr(parent, "settings", None) or {}).get("updates_dir", "")
+        self.connect("destroy", lambda *_: setattr(self, "_template_closed", True))
 
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
         self.add_button("OK", Gtk.ResponseType.OK)
@@ -1986,6 +2016,8 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
         scroller.add(self.tree)
         box.pack_start(scroller, True, True, 0)
 
+        self.template_status = Ui.label("")
+        box.pack_start(self.template_status, False, False, 0)
         self.load_templates()
         self.show_all()
 
@@ -2054,9 +2086,8 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
     def template_roots(self):
         from pathlib import Path
 
-        roots = [
-            Path(str(Path.home() / "Updater1C" / "1c-updates")),
-        ]
+        roots = [Path(self._configured_root) if self._configured_root
+                 else Path.home() / "Updater1C" / "1c-updates"]
 
         # Папки, добавленные вручную кнопкой "Выбрать папку шаблонов..."
         roots.extend(self.extra_roots)
@@ -2069,7 +2100,7 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
                 root = Path(root).expanduser()
                 key = str(root)
 
-                if key not in seen and root.exists():
+                if key not in seen:
                     seen.add(key)
                     result.append(root)
             except Exception:
@@ -2113,7 +2144,7 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
         if not product:
             return "Неопознанный шаблон — проверьте Name и Version", name or folder.name
         generation = ".".join(str(version).split(".")[:2])
-        return f"{product.title} {generation}", name
+        return f"{product.title} {generation} · {product.folder}", name
 
     def template_variants(self, folder):
         name, version = self.read_template_meta(folder)
@@ -2148,20 +2179,32 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
 
 
     def load_templates(self):
-        """Загружает локальные шаблоны 1С в плоскую ListStore-модель.
-
-        В 1.2.2-1.2.4 вызовы self.load_templates() остались,
-        а сам метод мог пропасть после незавершенной группировки шаблонов.
-        Плоская модель совместима с текущим accept_selected().
-        """
+        """Обход каталогов и чтение манифестов выполняются вне потока GTK."""
+        self._template_request += 1
+        current = self._template_request
+        wanted = self.template_filter.get_active_id() or "all"
+        roots = self.template_roots()
         self.store.clear()
+        self.template_status.set_text("Поиск шаблонов…")
 
-        wanted = "all"
-        try:
-            wanted = self.template_filter.get_active_id() or "all"
-        except Exception:
-            pass
+        def finish(rows):
+            if self._template_closed or current != self._template_request:
+                return False
+            for row in rows:
+                self.store.append(row)
+            self.template_status.set_text(
+                f"Найдено шаблонов — {len(rows)}" if rows else
+                "Шаблонов нет. Проверьте папку обновлений и выбранный тип.")
+            return False
 
+        def scan():
+            rows = self._scan_templates(roots, wanted, current)
+            GLib.idle_add(finish, rows)
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _scan_templates(self, roots, wanted, current):
+        rows = []
         folders = set()
         masks = [
             "1cv8.mft",
@@ -2171,13 +2214,13 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
             "1Cv8.1CD", "1cv8.1CD", "1cv8.1cd",
         ]
 
-        for root in self.template_roots():
-            try:
-                for mask in masks:
-                    for marker in root.rglob(mask):
-                        folders.add(marker.parent)
-            except Exception:
-                pass
+        for root in roots:
+            for folder, dirs, files in os.walk(root, followlinks=False):
+                if self._template_closed or current != self._template_request:
+                    return []
+                if not set(files).isdisjoint(masks):
+                    folders.add(Path(folder))
+                dirs[:] = [d for d in dirs if d not in ("_archives", "_metadata", ".backups")]
 
         for folder in sorted(folders, key=lambda x: str(x).lower()):
             try:
@@ -2195,7 +2238,7 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
                 except Exception:
                     product, conf = "Шаблоны 1С", v.get("name") or folder.name
 
-                self.store.append([
+                rows.append([
                     str(conf or ""),
                     str(v.get("title") or ""),
                     str(v.get("version") or ""),
@@ -2204,6 +2247,8 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
                     kind,
                     str(product or ""),
                 ])
+
+        return sorted(rows, key=lambda row: (row[6], self._template_version_sort_key(row[2]), row[3]))
 
     def refresh_templates(self, *_):
         """Совместимость со старыми обработчиками кнопок/патчами."""
@@ -2333,7 +2378,6 @@ class BaseDialog(Gtk.Dialog):
         settings=None,
     ):
         super().__init__(title=title, transient_for=parent, flags=0)
-        self.set_default_size(620, 720)
         self.parent_window = parent
         self.base = dict(base or {})
         self.groups = groups or []
@@ -2342,7 +2386,7 @@ class BaseDialog(Gtk.Dialog):
         self.add_button("OK", Gtk.ResponseType.OK)
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
 
-        box = self.get_content_area()
+        box = _dialog_area(self, 620, 720)
         grid = Gtk.Grid()
         grid.set_row_spacing(8)
         grid.set_column_spacing(12)
@@ -3821,7 +3865,6 @@ class PlatformDownloadDialog(Gtk.Dialog):
             transient_for=parent,
             flags=0,
         )
-        self.set_default_size(930, 680)
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
         self.add_button("Скачать", Gtk.ResponseType.OK)
 
@@ -3831,7 +3874,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
         self.queue_meta = {}
         self.release_meta = {}
 
-        box = self.get_content_area()
+        box = _dialog_area(self, 930, 680)
         main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         main.set_border_width(12)
         box.add(main)
@@ -4361,6 +4404,7 @@ def get_updater_app_icon_path():
     from pathlib import Path
 
     candidates = [
+        Path(__file__).resolve().parents[1] / "assets" / "updater1c.png",
         Path("/opt/updater1c-linux/icons/updater1c-linux.png"),
         Path(__file__).resolve().parents[1] / "icons" / "updater1c-linux.png",
         Path("/usr/share/icons/hicolor/512x512/apps/updater1c-linux.png"),
@@ -4487,7 +4531,13 @@ class MainWindow(Gtk.Window):
         self._apply_css()
 
         self.notebook = Gtk.Notebook()
-        self.add(self.notebook)
+        if width < 1150 or height < 555:
+            # При крупном масштабе доступны и крайние поля широких вкладок.
+            viewport = Gtk.ScrolledWindow()
+            viewport.add(self.notebook)
+            self.add(viewport)
+        else:
+            self.add(self.notebook)
 
         self._build_bases_tab()
         self._build_settings_tab()
@@ -4677,6 +4727,13 @@ class MainWindow(Gtk.Window):
         move_down.connect("clicked", self.on_move_selected_base_down)
         bottom.pack_start(move_up, False, False, 0)
         bottom.pack_start(move_down, False, False, 0)
+
+        for title, handler in (("Запустить", self.on_run_base_real),
+                               ("Конфигуратор", self.on_designer_base_real)):
+            launch = Ui.button(title)
+            launch.connect("clicked", handler)
+            bottom.pack_start(launch, False, False, 0)
+            self._base_action_buttons[title] = launch
 
         bottom.pack_end(b3, False, False, 0)
 
@@ -5197,6 +5254,8 @@ class MainWindow(Gtk.Window):
             has_targets = selected and not bool(vals.get("is_group")) if vals else False
 
         for title, enabled in (
+            ("Запустить", selected and not vals.get("is_group")),
+            ("Конфигуратор", selected and not vals.get("is_group")),
             ("▤  Свойства", selected),
             ("🔄  Проверить настройки", has_targets),
             ("▼  Скачать обновления", has_targets),
@@ -9289,10 +9348,15 @@ class MainWindow(Gtk.Window):
         try:
             self.save_current_credentials_to_selected_base(silent=True)
         except Exception as e:
-            self._append_log(f"Предупреждение: не удалось сохранить логин/пароль перед запуском: {type(e).__name__}: {e}")
+            self._append_log(f"Не удалось сохранить данные входа перед запуском ({type(e).__name__})")
 
         name = vals.get("name") or "-"
-        args = self.build_1c_launch_args(mode)
+        try:
+            args = self.build_1c_launch_args(mode)
+        except (RuntimeError, ValueError) as exc:
+            self._append_log(str(exc))
+            self.show_add_base_error("Не удалось запустить 1С", str(exc))
+            return
 
         # UPDATER1C_DESIGNER_LAUNCH_FIX_20260626
         # Защита от старых веток кода: при запуске конфигуратора не допускаем ENTERPRISE.
@@ -9307,9 +9371,13 @@ class MainWindow(Gtk.Window):
                 else:
                     args.insert(1, "DESIGNER")
 
-        env = self.onec_launch_env()
+        env = os.environ.copy()
         self._append_log(f"Запуск 1С {Path(args[0]).name} {launch_mode}. ARGS_REPR=<redacted>")
-        process = subprocess.Popen(args, close_fds=True, env=env, start_new_session=True)
+        try:
+            process = subprocess.Popen(args, close_fds=True, env=env, start_new_session=True)
+        except OSError as exc:
+            self.show_add_base_error("Ошибка запуска 1С", f"Проверьте доступность клиента. Код ОС {exc.errno}.")
+            return
         with self._active_process_lock:
             self._active_process = process
             self._operation_state = "running"
@@ -9461,62 +9529,78 @@ class MainWindow(Gtk.Window):
         hint = Ui.label("<small>Пароль сохраняется в системном хранилище Linux. В config.json пароль открытым текстом не пишется.</small>")
         grid.attach(hint, 1, 2, 1, 1)
 
+        self.its_login_entry.connect("changed", lambda *_: self.its_password_entry.set_text(""))
+        self.its_remove_button = Ui.button("Удалить пароль ИТС")
+        self.its_remove_button.connect("clicked", self._confirm_clear_its)
+        grid.attach(self.its_remove_button, 1, 3, 1, 1)
+        self.its_feedback = Ui.label("")
+        grid.attach(self.its_feedback, 1, 4, 1, 1)
+        self.connect("destroy", lambda *_: setattr(self, "_its_closed", True))
         return box
 
+    def _confirm_clear_its(self, *_):
+        login = self.its_login_entry.get_text().strip()
+        if not login or login != self.settings.get("its_login"):
+            self.its_feedback.set_text("Сначала сохраните выбранный логин.")
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                   message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.OK_CANCEL,
+                                   text="Удалить пароль ИТС для текущего логина?")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            self._change_its_secret("")
 
+    def _change_its_secret(self, password):
+        from u1c_credentials_session import _owner, _update_its
+        if getattr(self, "_its_busy", False):
+            return
+        login = self.its_login_entry.get_text().strip()
+        if not login:
+            self.its_feedback.set_text("Введите логин ИТС.")
+            return
+        settings = dict(self.settings, its_login=login, its_legacy_login=_owner(self.settings))
+        self._its_busy = True
+        self._its_password_runtime_cache = ""
+        self.its_password_entry.set_text("")
+        controls = (self.its_login_entry, self.its_password_entry, self.its_remove_button)
+        for control in controls:
+            control.set_sensitive(False)
+        self.its_feedback.set_text("Ожидание ответа защищённого хранилища…")
 
-    def save_its_settings_to_store(self):
-        login = self.its_login_entry.get_text().strip() if hasattr(self, "its_login_entry") else self.settings.get("its_login", "")
-        password = self.its_password_entry.get_text() if hasattr(self, "its_password_entry") else ""
-
-        self.settings["its_login"] = login
-
-        if password:
-            saved = False
-            try:
-                from u1c_credentials_session import _store_its
-                saved = _store_its(self, password)
-            except Exception as e:
-                self._append_log(f"Внимание: не удалось сохранить ИТС пароль в Secret Service: {type(e).__name__}: {e}")
-
-            if saved:
-                self.settings["its_password_saved"] = True
-                self.settings["its_password"] = ""
-
-                try:
-                    self.its_password_entry.set_text("")
-                    self.its_password_entry.set_placeholder_text("Пароль сохранен в системном хранилище")
-                except Exception:
-                    pass
-
-                self._append_log("ИТС пароль сохранен в системном хранилище.")
+        def finish(ok):
+            if getattr(self, "_its_closed", False):
+                return False
+            self._its_busy = False
+            for control in controls:
+                control.set_sensitive(True)
+            if ok or not password:
+                self.settings.update(its_secret_login=login, its_legacy_login=settings["its_legacy_login"])
+                self.settings["its_password_saved"] = bool(password)
+                saved = self.save_its_settings_to_store(cleared=not password)
+                self.its_password_entry.set_placeholder_text(
+                    "Пароль сохранён в системном хранилище" if password else "Введите пароль ИТС")
+                if not saved:
+                    self.its_feedback.set_text("Не удалось сохранить настройки.")
+                    return False
+            if ok:
+                text = "Пароль сохранён." if password else "Пароль удалён."
+            elif password:
+                text = "Запись не подтверждена. Проверьте доступ к ключнице."
             else:
-                self._append_log("ОШИБКА: ИТС пароль не удалось сохранить в системное хранилище.")
+                text = "Чтение отключено. Откройте ключницу и повторите удаление."
+            self.its_feedback.set_text(text)
+            return False
 
-        self.config["settings"] = self.settings
-        save_json(self.config_path, self.config)
-
-
-    def get_its_password_for_update(self, *, cached_only=False):
-        try:
-            if hasattr(self, "its_password_entry"):
-                typed = self.its_password_entry.get_text() or ""
-                if typed:
-                    return typed
-        except Exception:
-            pass
-
-        if cached_only:
-            return getattr(self, "_its_password_runtime_cache", "")
-        try:
-            from u1c_credentials_session import _lookup_its
-            value = _lookup_its(self) or ""
-            if value:
-                return value
-        except Exception:
-            pass
-
-        return ""
+        def worker():
+            try:
+                ok = _update_its(settings, password)
+            except Exception:
+                ok = False
+            GLib.idle_add(finish, ok)
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_save_settings_real(self, *_):
         self.collect_settings_from_widgets()
@@ -9531,6 +9615,12 @@ class MainWindow(Gtk.Window):
 
         self.settings.pop("selected_platform", None)
 
+        if getattr(self, "_its_busy", False):
+            return
+        typed = self.its_password_entry.get_text()
+        if typed:
+            self._change_its_secret(typed)
+            return
         if self.save_its_settings_to_store() is False:
             self._append_log("Сохранение настроек не подтверждено. Проверьте доступ и Secret Service.")
             return
@@ -10216,8 +10306,7 @@ class MainWindow(Gtk.Window):
                         )
 
                         program_root = update_program_dir(
-                            settings_snapshot,
-                            program,
+                            settings_snapshot, program, version=version,
                         )
 
                         metadata_dir = (
@@ -10311,6 +10400,9 @@ class MainWindow(Gtk.Window):
 
                             last_release = release
 
+                            # Запрещаем смешивать цепочки разных редакций одного кода.
+                            if update_program_dir(settings_snapshot, program, version=release) != program_root:
+                                raise ValueError("Редакция обновления не совпадает с выбранной базой.")
                             release_dir = update_release_dir(
                                 settings_snapshot,
                                 program,
@@ -11218,7 +11310,7 @@ class MainWindow(Gtk.Window):
 
                     steps = find_downloaded_update_steps(self.settings, program, current_version, log)
                     if not steps:
-                        log(f"Не найдены скачанные релизы в {update_program_dir(self.settings, program)}. Сначала нажми «Скачать обновления».")
+                        log(f"Не найдены скачанные релизы в {update_program_dir(self.settings, program, version=current_version)}. Сначала нажми «Скачать обновления».")
                         continue
 
                     if current_version:
@@ -11458,10 +11550,10 @@ def update_vendor_folder(vendor: str = "1c") -> str:
     return safe_name(value)
 
 
-def update_program_dir(settings: dict, program: str, vendor: str = "1c") -> Path:
+def update_program_dir(settings: dict, program: str, vendor: str = "1c", *, version="") -> Path:
     root = update_storage_root_dir(settings)
     from core.onec_products import storage_folder
-    folder = root / _safe_filename(update_vendor_folder(vendor)) / _safe_filename(storage_folder(program))
+    folder = root / _safe_filename(update_vendor_folder(vendor)) / _safe_filename(storage_folder(program, version))
     if folder.resolve() != folder.absolute():
         raise ValueError("Ссылка в каталоге обновлений")
     return folder
@@ -11483,7 +11575,7 @@ def version_to_update_folder(version: str) -> str:
 
 
 def update_release_dir(settings: dict, program: str, release: str, vendor: str = "1c") -> Path:
-    path = update_program_dir(settings, program, vendor) / _safe_filename(update_release_folder(release))
+    path = update_program_dir(settings, program, vendor, version=release) / _safe_filename(update_release_folder(release))
     if path.is_symlink():
         raise ValueError("Ссылка вместо каталога релиза")
     return path
