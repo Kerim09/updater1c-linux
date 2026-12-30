@@ -193,3 +193,32 @@ class Safety(unittest.TestCase):
         for name in ("hrm", "AccountingCORP", "AccountingCorp", "AccountingBase"):
             with self.assertRaises(ValueError):
                 gtk.config_project_nick(name)
+
+    def test_selects_second_profile_by_identity(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        store = gtk.Gtk.TreeStore(bool, str, str, str, str, str, str, str, int)
+        rows = [dict(name="Example", connect="/offline", _local_id=uid)
+                for uid in ("primary", "secondary")]
+        for index, row in enumerate(rows):
+            store.append(None, [False, row["name"], "", "", "", row["connect"], "", "", index])
+        tree = Mock()
+        win = SimpleNamespace(base_store=store, base_tree=tree, bases=rows, is_group_iter=lambda it: False)
+        self.assertTrue(gtk.MainWindow.select_base_by_name_connect(
+            win, "Example", "/offline", "secondary"))
+        self.assertEqual(str(tree.get_selection().select_path.call_args[0][0]), "1")
+
+    def test_saving_preferences_cannot_forget_locked_its_password(self):
+        class Win:
+            def save_config_safe(self):
+                return True
+        credentials.install(Win)
+        w = object.__new__(Win)
+        w.config = {}
+        w.settings = {"its_password_saved": True}
+        with patch.object(credentials, "_secret_tool_lookup", return_value=""):
+            w.save_its_settings_to_store()
+        self.assertTrue(w.settings["its_password_saved"])
+
+    def test_default_groups_are_not_local_examples(self):
+        self.assertEqual(gtk.known_groups_from_bases([]), [])

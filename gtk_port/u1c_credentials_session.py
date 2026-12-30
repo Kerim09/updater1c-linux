@@ -333,12 +333,6 @@ def _lookup_its(window: Any) -> str:
         value = _secret_tool_lookup(account)
 
         if value:
-            if account != stable:
-                _secret_tool_store(
-                    stable,
-                    value,
-                    "Обновлятор 1С — пароль ИТС",
-                )
             break
 
     if value:
@@ -371,7 +365,8 @@ def _store_its(
             "Обновлятор 1С — пароль ИТС",
         )
 
-    window.settings["its_password_saved"] = bool(stored)
+    if stored:
+        window.settings["its_password_saved"] = True
 
     return stored
 
@@ -616,10 +611,10 @@ def install(main_window_class: Any) -> None:
 
         self.settings["its_login"] = login
 
+        saved = True
+        self.settings["its_password"] = ""
         if typed_password:
             saved = _store_its(self, typed_password)
-            self.settings["its_password_saved"] = bool(saved)
-            self.settings["its_password"] = ""
             try:
                 self.its_password_entry.set_text("")
                 if saved:
@@ -628,11 +623,9 @@ def install(main_window_class: Any) -> None:
                     )
             except Exception:
                 pass
-        elif self.settings.get("its_password_saved"):
-            self.settings["its_password_saved"] = bool(_lookup_its(self))
 
         self.config["settings"] = self.settings
-        self.save_config_safe()
+        return self.save_config_safe() and saved
 
     def patched_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)

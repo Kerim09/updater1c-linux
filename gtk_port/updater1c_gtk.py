@@ -787,9 +787,6 @@ def known_groups_from_bases(bases):
         g = (b.get("group") or "").strip()
         if g and g not in result:
             result.append(g)
-    for g in ["Мое", "МФ", "Арктобако", "Перетрубция"]:
-        if g not in result:
-            result.append(g)
     return result
 
 
@@ -5390,7 +5387,7 @@ class MainWindow(Gtk.Window):
             pass
 
         try:
-            self.select_base_by_name_connect(base.get("name"), base.get("connect"))
+            self.select_base_by_name_connect(base.get("name"), base.get("connect"), base.get("_local_id"))
         except Exception:
             pass
 
@@ -7104,14 +7101,17 @@ class MainWindow(Gtk.Window):
 
             self.commit_base_changes(self.bases[:idx] + [base] + self.bases[idx+1:])
             # UPDATER1C_FIX_1_2_22_PASSWORD_APPLY
+            credential_error = False
             if getattr(dlg, "_u1c_password_changed", False):
                 new_password = str(dlg.password.get_text() or "")
                 if new_password:
                     saved = self.set_base_password(base, new_password)
                 else:
                     saved = self.clear_base_password(base)
-                if not saved:
-                    self.show_add_base_error("Свойства записаны, пароль не изменён в хранилище", "Проверьте Secret Service.")
+                if not saved or not self.save_config_safe():
+                    credential_error = True
+                    self.show_add_base_error("Свойства записаны, сохранение пароля не подтверждено",
+                                             "Проверьте Secret Service и доступ к настройкам.")
 
             new_name = str(base.get("name") or old_name)
             new_connect = str(base.get("connect") or old_connect)
@@ -7127,7 +7127,8 @@ class MainWindow(Gtk.Window):
             finally:
                 self._loading_base_credentials = False
 
-            self._append_log(f"Свойства базы сохранены: {new_name}")
+            if not credential_error:
+                self._append_log(f"Свойства базы сохранены: {new_name}")
             return
 
         except Exception as e:
@@ -7899,7 +7900,7 @@ class MainWindow(Gtk.Window):
 
         return group
 
-    def select_base_by_name_connect(self, name, connect):
+    def select_base_by_name_connect(self, name, connect, local_id=None):
         name = str(name or "")
         connect = str(connect or "")
 
@@ -7911,7 +7912,12 @@ class MainWindow(Gtk.Window):
                     row_name = str(self.base_store[child][1] or "")
                     row_connect = str(self.base_store[child][5] or "")
 
-                    if not self.is_group_iter(child) and row_name == name and row_connect == connect:
+                    idx = int(self.base_store[child][8])
+                    match = row_name == name and row_connect == connect
+                    if local_id:
+                        match = (0 <= idx < len(self.bases)
+                                 and self.bases[idx].get("_local_id") == local_id)
+                    if not self.is_group_iter(child) and match:
                         path = self.base_store.get_path(child)
                         self.base_tree.get_selection().select_path(path)
                         self.base_tree.expand_to_path(path)
@@ -7961,64 +7967,11 @@ class MainWindow(Gtk.Window):
 
         base["group"] = new_group
 
-        try:
-            self.config["bases"] = self.bases
-        except Exception:
-            pass
-
-        try:
-            self.save_config_safe()
-        except Exception as e:
-            try:
-                self._append_log(f"Не удалось сохранить список баз: {type(e).__name__}: {e}")
-            except Exception:
-                pass
-
-        try:
-            if hasattr(self, "base_store") and self.base_store is not None:
-                self.base_store.clear()
-        except Exception:
-            pass
-
-        try:
-            self._load_bases_tree()
-        except Exception as e:
-            try:
-                self._append_log(f"Не удалось обновить список баз: {type(e).__name__}: {e}")
-            except Exception:
-                pass
-
-        try:
-            self.base_tree.expand_all()
-        except Exception:
-            pass
-
-        try:
-            self.select_base_by_name_connect(new_name, new_connect)
-        except Exception:
-            pass
-
-        try:
-            self.base_tree.queue_draw()
-        except Exception:
-            pass
-
-        # Принудительно прокачиваем GTK-события, чтобы список обновился сразу,
-        # а не после полного перезапуска приложения.
-        try:
-            while Gtk.events_pending():
-                Gtk.main_iteration_do(False)
-        except Exception:
-            pass
-
-        try:
-            self._append_log(f"Список баз обновлен: {new_name} → группа «{new_group}»")
-        except Exception:
-            pass
-
+        self._load_bases_tree()
+        self.base_tree.expand_all()
+        self.select_base_by_name_connect(new_name, new_connect, base.get("_local_id"))
+        self.base_tree.queue_draw()
         return False
-
-
 
     def show_add_base_error(self, title, message):
         try:
@@ -8783,39 +8736,10 @@ class MainWindow(Gtk.Window):
         self._append_log(f"Группа добавлена: {name}")
 
     def refresh_bases_tree_after_add(self, base):
-        try:
-            self.config["bases"] = self.bases
-        except Exception:
-            pass
-
-        try:
-            self.save_config_safe()
-        except Exception:
-            pass
-
-        try:
-            self.base_store.clear()
-        except Exception:
-            pass
-
         self._load_bases_tree()
-
-        try:
-            self.base_tree.expand_all()
-        except Exception:
-            pass
-
-        try:
-            if not base.get("is_group"):
-                self.select_base_by_name_connect(base.get("name"), base.get("connect"))
-        except Exception:
-            pass
-
-        try:
-            while Gtk.events_pending():
-                Gtk.main_iteration_do(False)
-        except Exception:
-            pass
+        self.base_tree.expand_all()
+        if not base.get("is_group"):
+            self.select_base_by_name_connect(base.get("name"), base.get("connect"), base.get("_local_id"))
 
     def on_add_base(self, *_):
         self.flush_pending_tree_order()
@@ -8877,19 +8801,14 @@ class MainWindow(Gtk.Window):
 
             self.commit_base_changes([*self.bases, base])
 
-            try:
-                password = str(dlg.password.get_text() or "")
-
-                if password:
-                    self.set_base_password(base, password)
-            except Exception as e:
-                self._append_log(f"Не удалось сохранить пароль базы в keyring: {type(e).__name__}: {e}")
-
-            self.config["bases"] = self.bases
-            self.save_config_safe()
+            password = str(dlg.password.get_text() or "")
+            result = not password or (self.set_base_password(base, password) and self.save_config_safe())
             self.refresh_bases_tree_after_add(base)
-
             dlg.destroy()
+            if not result:
+                self.show_add_base_error("База добавлена. Пароль не подтверждён",
+                                         "Проверьте Secret Service и доступ к настройкам.")
+                return
 
             self._append_log(f"База добавлена: {base.get('name')}")
 
@@ -9616,15 +9535,15 @@ class MainWindow(Gtk.Window):
         self.settings["platform_root"] = str(root)
 
         common_starter = root / "common" / "1cestart"
-        self.settings["one_c_start"] = str(common_starter)
-        self.settings["one_c_common_path"] = str(common_starter)
+        if common_starter.is_file() and os.access(common_starter, os.X_OK):
+            self.settings["one_c_start"] = str(common_starter)
+            self.settings["one_c_common_path"] = str(common_starter)
 
         self.settings.pop("selected_platform", None)
 
-        self.save_its_settings_to_store()
-
-        self.config["settings"] = self.settings
-        save_json(self.config_path, self.config)
+        if self.save_its_settings_to_store() is False:
+            self._append_log("Сохранение настроек не подтверждено. Проверьте доступ и Secret Service.")
+            return
 
         self._append_log(
             "Настройки сохранены. Каталог платформ 1С: "
@@ -10884,9 +10803,7 @@ class MainWindow(Gtk.Window):
                 log("xvfb-run не найден. Запуск будет обычным. Установить можно: sudo apt install xvfb -y")
 
         env = self.onec_command_env_for_maintenance()
-        log("Команда: " + self.mask_1c_command_for_log(final_args))
-        if env.get("LD_PRELOAD"):
-            log("LD_PRELOAD: " + env.get("LD_PRELOAD", ""))
+        log(f"Компонент 1С {Path(args[0]).name}, режим {mode}")
 
         self._operation_cancel_requested = False
         proc = subprocess.Popen(

@@ -65,3 +65,22 @@ class Transaction(unittest.TestCase):
         with self.assertRaises(OSError):
             self.install()
         self.assertFalse(self.app.exists())
+
+    def test_existing_installer_lock_and_foreign_desktop(self):
+        import fcntl
+        import os
+        lock = os.open(self.root / "opt", installer.FLAGS)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                self.install()
+        finally:
+            os.close(lock)
+        self.assertFalse(self.app.exists())
+        extra = self.root / "usr/share/applications/updater1c-extra.desktop"
+        extra.parent.mkdir(parents=True)
+        extra.write_text("external")
+        snap = self.install()
+        installer.transact(self.root, self.project, self.files, restore=snap)
+        self.assertEqual(extra.read_text(), "external")
+        self.assertFalse(self.app.exists())
