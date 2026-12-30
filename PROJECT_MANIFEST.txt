@@ -1,6 +1,6 @@
 Обновлятор 1С Linux
-Текущий релиз: 1.2.26-test.1
-Статус TEST
+Текущий релиз: 1.2.26-rc.1
+Статус RC
 
 Файлы исходного архива
 .gitattributes
@@ -36,6 +36,7 @@ RELEASE_NOTES_v1.2.24-test.1.md
 RELEASE_NOTES_v1.2.24-test.2.md
 RELEASE_NOTES_v1.2.24.md
 RELEASE_NOTES_v1.2.25.md
+RELEASE_NOTES_v1.2.26-rc.1.md
 RELEASE_NOTES_v1.2.26-test.1.md
 VERSION
 assets/updater1c-linux.svg

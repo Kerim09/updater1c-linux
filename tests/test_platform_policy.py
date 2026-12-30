@@ -308,3 +308,45 @@ class PlatformPolicy(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "vrsbase.so"):
             self.gtk.build_1c_args(dict(self.file, platform_version="8.5.1.1529"),
                                    self.settings, "ENTERPRISE")
+
+    def test_designer_cannot_be_redirected_by_client_symlink(self):
+        folder = Path(self.add("8.5.1.1529")).parent
+        thin = self.add(folder.name, "1cv8c")
+        (folder / "1cv8").unlink()
+        (folder / "1cv8").symlink_to("1cv8c")
+        self.assertFalse(self.choose())
+        self.assertFalse(self.choose(mode="DESIGNER"))
+        self.assertEqual(self.choose(client_mode="thin"), thin)
+
+    def test_backup_restore_and_batch_require_designer(self):
+        with patch.object(sys, "path", [str(ROOT / "gtk_port"), *sys.path]):
+            import updater1c_backup_plugin as backup
+            import updater1c_restore_plugin as restore
+        build = "8.3.27.2214"
+        full = self.add(build)
+        self.add("8.3.27.2490", "1cv8c")
+        base = dict(kind="server", connect="host\\db", client_mode="thin",
+                    platform_version="8.3.*", _settings=self.settings)
+        window = SimpleNamespace(settings=self.settings)
+        for plugin in (backup, restore):
+            with patch.object(plugin, "_G", vars(self.gtk)):
+                self.assertEqual(plugin._find_1c_exe(base), full)
+        Path(full).with_name("config.so").unlink()
+        for plugin in (backup, restore):
+            with patch.object(plugin, "_G", vars(self.gtk)), self.assertRaisesRegex(RuntimeError, "Конфигуратора"):
+                plugin._find_1c_exe(base)
+        for option in ("/DumpCfg", "/LoadCfg", "/DumpIB", "/RestoreIB", "/UpdateCfg", "/UpdateDBCfg"):
+            with self.subTest(option=option), self.assertRaisesRegex(RuntimeError, "Конфигуратора"):
+                self.gtk.MainWindow.run_1c_update_batch(window, lambda *_: None, base,
+                                                       "DESIGNER", [option], 5, hidden_xvfb=True)
+
+    def test_file_and_server_capabilities_are_independent(self):
+        thin = self.add("8.5.1.1644", "1cv8c")
+        settings = dict(self.settings, one_c_start=thin, selected_platform=thin)
+        local = dict(self.file, client_mode="thin", platform_exe=thin)
+        self.assertFalse(self.gtk.select_platform_exe_for_base(local, settings, "ENTERPRISE"))
+        server = dict(local, kind="server", connect='Srvr="host";Ref="db";')
+        self.assertEqual(self.gtk.select_platform_exe_for_base(server, settings, "ENTERPRISE"), thin)
+        self.assertFalse(self.gtk.select_platform_exe_for_base(server, settings, "DESIGNER"))
+        self.assertFalse(self.gtk.select_platform_exe_for_base(dict(server, supports_thin=False),
+                                                              settings, "ENTERPRISE"))
