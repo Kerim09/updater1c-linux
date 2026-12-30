@@ -1,5 +1,5 @@
 Обновлятор 1С Linux
-Текущий релиз: 1.2.24
+Текущий релиз: 1.2.25
 Статус RELEASE
 
 Файлы исходного архива
@@ -35,6 +35,7 @@ RELEASE_NOTES_v1.2.24-rc.1.md
 RELEASE_NOTES_v1.2.24-test.1.md
 RELEASE_NOTES_v1.2.24-test.2.md
 RELEASE_NOTES_v1.2.24.md
+RELEASE_NOTES_v1.2.25.md
 VERSION
 assets/updater1c-linux.svg
 assets/updater1c.png
@@ -69,10 +70,12 @@ packaging/linux/updater1c-gtk-gui
 packaging/linux/updater1c-linux
 packaging/linux/updater1c-linux.desktop
 requirements.txt
+tests/gtk_cancel_driver.py
 tests/gtk_cycle_driver.py
 tests/run_credentials_tests.sh
 tests/test_async_config_download.py
 tests/test_audit_integrity.py
+tests/test_cancel_transfer.py
 tests/test_credentials_persistence_unittest.py
 tests/test_download_boundaries.py
 tests/test_gtk_cycles.py
