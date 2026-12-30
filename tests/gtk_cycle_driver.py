@@ -32,6 +32,17 @@ def flush():
         Gtk.main_iteration_do(False)
 flush()
 
+if i == 0:
+    # Проверяем в том числе скрытую вкладку отчёта. Её минимальная
+    # высота влияла и на доступность управления базами в Astra Linux.
+    w.notebook.set_current_page(3)
+    flush()
+    minimum, _ = w.get_preferred_size()
+    assert minimum.width <= 1248 and minimum.height <= 680, (minimum.width, minimum.height)
+    w.notebook.set_current_page(0)
+    flush()
+    assert all(b.get_mapped() for b in w._base_action_buttons.values())
+
 def marks():
     return ''.join((b.get('marker', 'z') for b in w.bases))
 

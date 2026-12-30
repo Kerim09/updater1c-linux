@@ -4456,7 +4456,14 @@ class MainWindow(Gtk.Window):
                 self.set_icon_from_file(icon_path)
         except Exception:
             pass
-        self.set_default_size(1320, 712)
+        # Учитываем рабочую область без панели рабочего стола и рамки окна.
+        display = self.get_display()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        area = monitor.get_workarea() if monitor else None
+        width = min(1420, area.width - 32) if area else 1320
+        height = min(712, area.height - 64) if area else 712
+        self.set_default_size(width, height)
+        self._compact_actions = width < 1380
 
         # UPDATER1C_MAIN_WINDOW_CENTER_PATCH_BEGIN
         try:
@@ -4598,8 +4605,15 @@ class MainWindow(Gtk.Window):
         creds.attach(Ui.label("Пароль:"), 0, 1, 1, 1)
         creds.attach(self.base_password, 1, 1, 1, 1)
 
-        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        tab.pack_start(actions, False, False, 0)
+        # Модуль архивации добавляет свою кнопку после показа окна.
+        # При крупном шрифте или ручном сужении окна доступна прокрутка.
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        toolbar = self._scrolled(rows)
+        toolbar.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        toolbar.set_overlay_scrolling(False)
+        tab.pack_start(toolbar, False, False, 0)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        rows.pack_start(actions, False, False, 0)
 
         buttons = [
             ("📁  Добавить базу", self.on_add_base),
@@ -4611,7 +4625,10 @@ class MainWindow(Gtk.Window):
             ("🔍  Установить обновления", self.on_auto_update),
         ]
         self._base_action_buttons = {}
-        for title, handler in buttons:
+        for index, (title, handler) in enumerate(buttons):
+            if index == 4 and self._compact_actions:
+                actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                rows.pack_start(actions, False, False, 0)
             b = Ui.button(title)
             b.connect("clicked", handler)
             actions.pack_start(b, False, False, 0)
@@ -9734,8 +9751,11 @@ class MainWindow(Gtk.Window):
         links.pack_start(b_platforms, False, False, 0)
 
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        right.set_size_request(420, -1)
-        body.pack_start(right, False, False, 0)
+        # Высота скрытого отчёта не должна вытеснять нижние кнопки баз за экран.
+        details = self._scrolled(right)
+        details.set_min_content_width(420)
+        details.set_min_content_height(220)
+        body.pack_start(details, False, False, 0)
 
         current = Gtk.Grid()
         current.set_column_spacing(12)
