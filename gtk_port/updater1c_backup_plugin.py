@@ -440,10 +440,19 @@ def _extract_base_from_values(values) -> dict:
         if maybe_config != info["version"] and maybe_config != info["path"]:
             info["config"] = maybe_config
 
+    if len(values) >= 9 and isinstance(values[0], bool):
+        info["platform"] = str(values[6] or "")
     return info
 
 
 def _current_base_from_tree(tree) -> dict:
+    win = tree.get_toplevel()
+    if getattr(win, "base_tree", None) is tree:
+        row = dict(win.selected_base_config())
+        if row:
+            row.update(path=row["connect"], type=row["kind"], platform=row.get("platform_version", ""),
+                       _settings={"platform_root": win.settings.get("platform_root", "")})
+        return row
     return _extract_base_from_values(_tree_row_values(tree))
 
 
@@ -731,7 +740,7 @@ def _open_backup_dialog(parent, base: dict):
     base_path = base.get("path") or ""
 
     settings = getattr(parent, "settings", None) or {}
-    backup_root = settings.get("backup_dir") or settings.get("backups_dir") or "/mnt/DataStore/Updater1C/1c-backups"
+    backup_root = settings.get("backup_dir") or settings.get("backups_dir") or str(Path.home() / "Updater1C" / "1c-backups")
     default_dir = Path(backup_root).expanduser() / base_name
     default_dir.mkdir(parents=True, exist_ok=True)
 
@@ -901,51 +910,11 @@ def _output_file(out_dir: Path, base: dict, ext: str, suffix: str = "") -> Path:
     return out_dir / f"{base_name}{ver_part}{suffix_part}_{_now_stamp()}.{ext.lstrip('.')}"
 
 
-def _find_1c_exe(preferred_platform: str = "") -> str:
-    preferred_platform = str(preferred_platform or "").strip()
-
-    if preferred_platform.startswith("/") and Path(preferred_platform).exists():
-        return preferred_platform
-
-    candidates = []
-
-    for root in (
-        Path("/opt/1cv8/x86_64"),
-        Path("/opt/1cv8/i386"),
-        Path("/opt/1C/v8.3/x86_64"),
-        Path("/opt/1C/v8.3/i386"),
-        Path("/opt/1C/v8.5/x86_64"),
-        Path("/opt/1C/v8.5/i386"),
-    ):
-        try:
-            if root.exists():
-                for exe in root.glob("*/1cv8"):
-                    candidates.append(exe)
-        except Exception:
-            pass
-
-    for name in ("1cv8", "1cv8c"):
-        exe = shutil.which(name)
-        if exe:
-            candidates.append(Path(exe))
-
-    def version_tuple(p: Path):
-        m = re.search(r"(\d+\.\d+\.\d+\.\d+)", str(p))
-        if not m:
-            return (0, 0, 0, 0)
-        return tuple(int(x) for x in m.group(1).split("."))
-
-    if preferred_platform:
-        matched = [p for p in candidates if preferred_platform in str(p)]
-        if matched:
-            matched.sort(key=version_tuple, reverse=True)
-            return str(matched[0])
-
-    if candidates:
-        candidates.sort(key=version_tuple, reverse=True)
-        return str(candidates[0])
-
-    return ""
+def _find_1c_exe(base: dict) -> str:
+    record = dict(base)
+    record.setdefault("kind", base.get("type") or "file")
+    record.setdefault("connect", base.get("path") or "")
+    return _G["select_platform_exe_for_base"](record, base.get("_settings", {}), "DESIGNER")
 
 
 def _with_xvfb(cmd: list[str]) -> list[str]:
@@ -1051,7 +1020,7 @@ def _backup_file_zip(base: dict, out_dir: Path) -> Path:
 
 
 def _backup_dt(base: dict, out_dir: Path, user: str, password: str) -> Path:
-    onec = _find_1c_exe(base.get("platform") or "")
+    onec = _find_1c_exe(base)
     if not onec:
         raise RuntimeError("Не найден исполняемый файл 1С 1cv8")
 
@@ -1084,8 +1053,6 @@ def _backup_dt(base: dict, out_dir: Path, user: str, password: str) -> Path:
     if user:
         cmd.append("/N" + user)
 
-    if password:
-        cmd.append("/P" + password)
 
     cmd.extend(["/DumpIB", str(out_file), "/Out", str(log_file), "-NoTruncate"])
 
@@ -1156,14 +1123,14 @@ def _backup_mssql(base: dict, out_dir: Path, server: str, db_name: str, user: st
     cmd = ["sqlcmd", "-S", server, "-Q", sql]
 
     if user:
-        cmd.extend(["-U", user, "-P", password or ""])
+        cmd.extend(["-U", user])
     else:
         cmd.append("-E")
 
     _append_log(f"Microsoft SQL BACKUP DATABASE: {db_name}")
     _append_log("Команда: " + _cmd_join(cmd))
 
-    result = subprocess.run(cmd)
+    result = subprocess.run(cmd, env={**os.environ, "SQLCMDPASSWORD": password or ""})
 
     if result.returncode != 0:
         raise RuntimeError(f"sqlcmd завершился с кодом {result.returncode}")

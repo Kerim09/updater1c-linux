@@ -14,7 +14,9 @@ class ReleaseGtkBatchCheckTests(unittest.TestCase):
         cls.tree = ast.parse(cls.source_text, filename=str(SOURCE))
 
     def test_version_is_current_release(self):
-        self.assertEqual((ROOT / "VERSION").read_text(encoding="utf-8").strip(), "1.2.22")
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertRegex(version, r"^\d+\.\d+\.\d+(-[a-z]+\.\d+)?$")
+        self.assertIn("Текущий релиз: " + version, (ROOT / "PROJECT_MANIFEST.txt").read_text())
 
     def test_runtime_version_is_not_hardcoded_to_previous_release(self):
         self.assertIn("APP_VERSION = read_application_version()", self.source_text)

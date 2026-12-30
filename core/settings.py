@@ -9,7 +9,7 @@ from .runtime import USER_CONFIG_DIR, SETTINGS_FILE
 class Settings:
     def __init__(self):
         self.data = {
-            "bases_dir": "/mnt/Data/bases",
+            "bases_dir": str(Path.home() / "1c-bases"),
             "updates_dir": str(Path.home() / "1c-updates"),
             "reports_dir": str(Path.home() / "1c-update-reports"),
             "backups_dir": str(Path.home() / "1c-backups"),

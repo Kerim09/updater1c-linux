@@ -952,7 +952,7 @@ def _selected_backup_from_report_combo() -> Path | None:
     root = Path(
         settings.get("backup_dir")
         or settings.get("backups_dir")
-        or "/mnt/DataStore/Updater1C/1c-backups"
+        or str(Path.home() / "Updater1C" / "1c-backups")
     ).expanduser()
     base_name = _safe_name(base.get("name"), "")
 

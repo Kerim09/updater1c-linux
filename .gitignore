@@ -62,3 +62,6 @@ legacy/patch_backups/
 mcp-server.log
 mcp-server.log.*
 *.before-*
+
+# Operator backups and private build workspaces
+.backups/

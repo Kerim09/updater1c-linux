@@ -768,11 +768,12 @@ def _test_profile_thread(parent, profile: dict):
 
             user = profile.get("username") or ""
             if user:
-                cmd += ["-U", user, "-P", password or ""]
+                cmd += ["-U", user]
+                env["SQLCMDPASSWORD"] = password or ""
             else:
                 cmd += ["-E"]
 
-            result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            result = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
 
         elif "oracle" in typ:
             cmd_bin = _cmd_from_bin(profile, "sqlplus")
@@ -780,11 +781,13 @@ def _test_profile_thread(parent, profile: dict):
                 raise FileNotFoundError("sqlplus")
             user = profile.get("username") or ""
             db = profile.get("database_or_template") or profile.get("host") or ""
+            if any(c in str(field) for c in "\r\n" for field in (user, password, db)):
+                raise ValueError("Недопустимый перевод строки")
             conn = f"{user}/{password}@{db}" if user else db
 
             result = subprocess.run(
-                [cmd_bin, "-L", "-S", conn],
-                input="select 1 from dual;\nexit;\n",
+                [cmd_bin, "-L", "-S", "/nolog"],
+                input=f"connect {conn}\nselect 1 from dual;\nexit;\n",
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -812,6 +815,8 @@ def _test_profile_thread(parent, profile: dict):
         out = (result.stdout or "").strip()
         err = (result.stderr or "").strip()
         text = (out + "\n" + err).strip()
+        if password:
+            text = text.replace(password, "***")
 
         if result.returncode == 0:
             done("Тест подключения успешен", text or "Команда завершилась успешно.", "info")
@@ -907,7 +912,7 @@ def _enhanced_backup_dialog(backup_mod, parent, base: dict):
     base_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(base.get("name") or "base")).strip("._-")
     base_type = (base.get("type") or "").lower()
 
-    default_dir = Path("/mnt/DataStore/Updater1C/1c-backups") / base_name
+    default_dir = Path(str(Path.home() / "Updater1C" / "1c-backups")) / base_name
     default_dir.mkdir(parents=True, exist_ok=True)
 
     dlg = Gtk.Dialog(

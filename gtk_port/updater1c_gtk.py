@@ -104,10 +104,10 @@ def save_json(path: Path, data: dict):
             suffix=".tmp",
             delete=False,
         ) as temp:
+            temp_name = temp.name
             temp.write(payload)
             temp.flush()
             os.fsync(temp.fileno())
-            temp_name = temp.name
 
         if old_mode is not None:
             os.chmod(temp_name, old_mode)
@@ -115,6 +115,13 @@ def save_json(path: Path, data: dict):
             os.chmod(temp_name, 0o600)
 
         os.replace(temp_name, path)
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if path.read_bytes() != payload.encode("utf-8"):
+            raise OSError("Не удалось проверить сохранённые настройки")
     finally:
         if temp_name:
             try:
@@ -282,17 +289,10 @@ def platform_root_from_settings(settings=None):
 
 def platform_search_roots(settings=None):
     root = platform_root_from_settings(settings)
-    result = []
-    for candidate in (
-        root / "x86_64",
-        root / "i386",
-        root / "aarch64",
-        root / "arm64",
-        root,
-    ):
-        if candidate not in result:
-            result.append(candidate)
-    return result
+    import platform
+    machine = platform.machine().lower()
+    arch = {"x86_64": ("x86_64", "i386"), "aarch64": ("aarch64", "arm64")}.get(machine, (machine,))
+    return [root / name for name in arch] + [root]
 
 
 def version_key(version: str):
@@ -327,7 +327,7 @@ def find_platform_version_dirs(settings=None):
             ):
                 return
 
-            found[version] = version_dir
+            found.setdefault(version, version_dir)
         except Exception:
             return
 
@@ -354,7 +354,7 @@ def find_platform_version_dirs(settings=None):
 def find_platforms(settings=None):
     result = {}
     for version, version_dir in find_platform_version_dirs(settings).items():
-        for exe_name in ("1cv8c", "1cv8", "1cv8s"):
+        for exe_name in ("1cv8", "1cv8c"):
             exe = version_dir / exe_name
             if exe.is_file() and os.access(exe, os.X_OK):
                 result[version] = str(exe)
@@ -372,13 +372,36 @@ def platform_rule_matches(rule, version):
     if rule == "8.*":
         return version.startswith("8.")
 
-    if rule in ("8.3", "8.5"):
-        return version.startswith(rule + ".")
+    if re.fullmatch(r"8(?:\.\d+){0,2}", rule):
+        return version == rule or version.startswith(rule + ".")
 
     if rule.endswith(".*"):
         return version.startswith(rule[:-1])
 
     return version == rule
+
+
+def _usable_client(exe):
+    """Check executability and dependencies without running the client."""
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        return False
+    try:
+        if exe.is_symlink() and exe.resolve().parent != exe.parent.resolve():
+            return False
+        with exe.open("rb") as stream:
+            header = stream.read(20)
+        if not header.startswith(b"\x7fELF"):
+            return header.startswith(b"#!")
+        machine = int.from_bytes(header[18:20], "little")
+        loader = {62: "/lib64/ld-linux-x86-64.so.2", 3: "/lib/ld-linux.so.2",
+                  183: "/lib/ld-linux-aarch64.so.1"}.get(machine)
+        if not loader:
+            return False
+        result = subprocess.run([loader, "--list", str(exe)], timeout=3,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return result.returncode == 0
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
 
 
 def platform_candidate_versions(rule, settings=None, executable_names=()):
@@ -391,8 +414,7 @@ def platform_candidate_versions(rule, settings=None, executable_names=()):
             continue
 
         if executable_names and not any(
-            (version_dir / name).is_file()
-            and os.access(version_dir / name, os.X_OK)
+            _usable_client(version_dir / name)
             for name in executable_names
         ):
             continue
@@ -412,28 +434,22 @@ def resolve_platform_version(rule, settings=None, executable_names=()):
     return matches[0] if matches else ""
 
 
-def resolve_platform_executable(rule, settings=None, executable_names=()):
-    executable_names = tuple(
-        executable_names or ("1cv8c", "1cv8", "1cv8s")
-    )
-
-    version = resolve_platform_version(
-        rule,
-        settings=settings,
-        executable_names=executable_names,
-    )
-    if not version:
-        return ""
-
-    version_dir = find_platform_version_dirs(settings).get(version)
-    if version_dir is None:
-        return ""
-
-    for name in executable_names:
-        exe = version_dir / name
-        if exe.is_file() and os.access(exe, os.X_OK):
-            return str(exe)
-
+def resolve_platform_executable(rule, settings=None, executable_names=(), *,
+                                server_version="", minimum="", maximum=""):
+    names = executable_names or ("1cv8", "1cv8c")
+    for version, directory in find_platform_version_dirs(settings).items():
+        if not platform_rule_matches(rule, version):
+            continue
+        if server_version and not platform_rule_matches(server_version, version):
+            continue
+        if minimum and version_key(version) < version_key(minimum):
+            continue
+        if maximum and version_key(version) > version_key(maximum):
+            continue
+        for name in names:
+            exe = directory / name
+            if _usable_client(exe):
+                return str(exe)
     return ""
 
 
@@ -459,73 +475,77 @@ def find_1cestart(configured="", settings=None):
 
 def select_platform_exe_for_base(base: dict, settings: dict, mode: str):
     base = base or {}
-    settings = settings or {}
-
-    rule = str(
-        base.get("platform_version") or "8.*"
-    ).strip() or "8.*"
-
-    client_mode = str(
-        base.get("client_mode") or "thin"
-    ).strip().lower()
-
-    mode = str(mode or "ENTERPRISE").strip().upper()
-
-    if mode == "DESIGNER":
-        executable_names = ("1cv8",)
-    elif client_mode in ("thick", "толстый", "толстый клиент"):
-        executable_names = ("1cv8", "1cv8c", "1cv8s")
+    kind, _ = normalize_base_kind_and_connect(base)
+    rule = str(base.get("platform_version", base.get("platform", "")) or "8.*").strip()
+    client = str(base.get("client_mode") or "auto").strip().casefold()
+    thick = client in ("thick", "thickclient", "толстый", "толстый клиент")
+    thin = client in ("thin", "thinclient", "тонкий", "тонкий клиент")
+    if mode.upper() == "DESIGNER":
+        if kind == "web":
+            return ""
+        names = ("1cv8",)
+    elif kind == "web":
+        names = () if thick else ("1cv8c",)
+    elif thick or (not thin and kind == "file"):
+        names = ("1cv8",)
     else:
-        executable_names = ("1cv8c", "1cv8", "1cv8s")
-
-    for key in ("platform_path", "platform_exe"):
-        raw = str(base.get(key) or "").strip()
-        if not raw:
-            continue
-
-        candidate = Path(raw).expanduser()
-        if (
-            candidate.is_file()
-            and candidate.name in executable_names
-            and platform_rule_matches(rule, candidate.parent.name)
-            and os.access(candidate, os.X_OK)
-        ):
+        names = ("1cv8c",) if thin else ("1cv8c", "1cv8")
+    if mode.upper() != "DESIGNER":
+        names = tuple(name for name in names if base.get(
+            "supports_thin" if name == "1cv8c" else "supports_thick", True))
+    if not names:
+        return ""
+    server = base.get("server_version", "") if kind == "server" else ""
+    minimum = base.get("min_platform_version") or base.get("required_platform_version")
+    maximum = base.get("max_platform_version")
+    # Explicit binary paths only pin an exact build. A cached resolved path
+    # must not turn a wildcard into a fixed version.
+    for field in ("platform_path", "platform_exe"):
+        candidate = Path(str(base.get(field) or "")).expanduser()
+        if (candidate.is_absolute() and candidate.name in names and candidate.parent.name == rule
+                and (not server or platform_rule_matches(server, rule))
+                and (not minimum or version_key(rule) >= version_key(minimum))
+                and (not maximum or version_key(rule) <= version_key(maximum))
+                and _usable_client(candidate)):
             return str(candidate)
+    return resolve_platform_executable(rule, settings, names, server_version=server,
+                                       minimum=minimum, maximum=maximum)
 
-    return resolve_platform_executable(
-        rule,
-        settings=settings,
-        executable_names=executable_names,
-    )
+
+def client_mode_from_caption(caption):
+    return {"Толстый клиент": "thick", "Тонкий клиент": "thin"}.get(caption, "auto")
 
 
 def build_1c_args(base: dict, settings: dict, mode: str):
+    mode = mode.upper()
     exe = select_platform_exe_for_base(base, settings, mode)
-    if not exe:
-        raise RuntimeError("Платформа 1С не найдена. Проверьте настройки платформы.")
-
     kind, connect = normalize_base_kind_and_connect(base)
-
-    args = [exe, mode]
-
-    if kind == "server":
-        args.append("/S" + connect)
-    elif kind == "web":
-        args.append("/WS" + connect)
-    else:
-        args.append("/F" + connect)
-
-    user = base.get("user") or ""
-    password = base.get("password") or ""
-    launch_parameters = base.get("launch_parameters") or ""
-
+    if not exe:
+        found = ", ".join(find_platform_version_dirs(settings)) or "нет"
+        required = base.get("platform_version") or "8.*"
+        client = base.get("client_mode") or "auto"
+        raise RuntimeError(f"Нет совместимой 1С {required} ({kind}, {client}, {mode}). "
+                           f"Установлены {found}. Для файловой ИБ в авторежиме и DESIGNER нужен 1cv8.")
+    if not connect or re.search(r"(?i)(?:^|;)\s*(?:pwd|password)\s*=", connect):
+        raise ValueError("Проверьте подключение. Пароль в строке запуска недопустим.")
+    if kind == "web":
+        from urllib.parse import urlsplit
+        url = urlsplit(connect)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.query or url.fragment or "\\" in connect):
+            raise ValueError("Укажите веб-адрес базы без данных доступа и параметров.")
+    prefix = {"server": "/S", "web": "/WS", "file": "/F"}[kind]
+    args = [exe, mode, prefix + connect]
+    user = base.get("user") or base.get("login")
     if user:
         args.append("/N" + user)
-    if password:
-        args.append("/P" + password)
-    if launch_parameters:
-        args.extend(shlex.split(launch_parameters))
-
+    launch_params = base.get("launch_parameters") or base.get("launch_params") or ""
+    if launch_params:
+        start = len(args)
+        args.extend(shlex.split(launch_params))
+        if any(re.match(r"(?i)^(?:[/\-]P(?!erfect$|rivilegedMode$|ort\b)|/IBConnectionString|/WSP|/ProxyPassword|--?pass)", x)
+               or re.search(r"(?i)(?:^|;)\s*(?:pwd|password)\s*=", x) for x in args[start:]):
+            raise ValueError("Параметры авторизации нельзя передавать в строке запуска.")
     return args
 
 
@@ -649,7 +669,7 @@ def detect_metadata_by_dump(base: dict, settings: dict, log_func):
     if not platform:
         raise RuntimeError("Платформа 1С для DESIGNER не найдена.")
 
-    reports_dir = Path(settings.get("reports_dir") or "/mnt/DataStore/Updater1C/1c-update-reports")
+    reports_dir = Path(settings.get("reports_dir") or str(Path.home() / "Updater1C" / "1c-update-reports"))
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="u1c_gtk_metadata_dump_"))
@@ -898,41 +918,30 @@ class Ui:
 
 
 def http_json_post(url: str, body: dict, timeout: int = 120, login: str = "", password: str = "") -> dict:
-    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": f"updater1c-linux/{APP_VERSION}",
-        "Content-Type": "application/json",
-    }
+    import requests
+
+    if url not in {GtkOneCUpdateApi.BASE_URL + suffix for suffix in
+                   (GtkOneCUpdateApi.UPDATE_INFO_PATH, GtkOneCUpdateApi.UPDATE_PATH)}:
+        raise ValueError("Недопустимый адрес API обновлений")
+    headers = {"Accept": "application/json", "User-Agent": f"updater1c-linux/{APP_VERSION}"}
     if login or password:
-        token = base64.b64encode(f"{login}:{password}".encode("utf-8")).decode("ascii")
+        token = base64.b64encode(f"{login}:{password}".encode()).decode("ascii")
         headers["Authorization"] = f"Basic {token}"
-
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers=headers,
-        method="POST",
-    )
-
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-            text = raw.decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        err = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {e.code}: {err[:1200]}")
-    except Exception as e:
-        raise RuntimeError(f"{type(e).__name__}: {e}")
-
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(url, json=body, headers=headers,
+                                    allow_redirects=False, timeout=timeout)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"update-api: {type(exc).__name__}") from None
+    if response.status_code != 200:
+        raise RuntimeError(f"update-api: HTTP {response.status_code}")
     try:
-        data = json.loads(text)
-    except Exception:
-        raise RuntimeError(f"Ответ update-api не JSON: {text[:1200]}")
-
-    if isinstance(data, dict) and data.get("errorName"):
-        raise RuntimeError(f"{data.get('errorName')}: {data.get('errorMessage')}")
-
+        data = response.json()
+    except ValueError:
+        raise RuntimeError("Ответ update-api не JSON") from None
+    if not isinstance(data, dict) or data.get("errorName"):
+        raise RuntimeError("Сервис обновлений отклонил запрос")
     return data
 
 
@@ -1018,12 +1027,25 @@ def update_item_release_version(item: dict, fallback: str = "") -> str:
     return ""
 
 
+def _public_metadata(data):
+    if isinstance(data, dict):
+        return {key: _public_metadata(value) for key, value in data.items()
+                if key.lower() in {"configurationversion", "versionnumber", "targetversionnumber",
+                                   "version", "newversionnumber", "upgradesequence", "platformversion",
+                                   "filename", "updatefilename", "size", "sha256", "versionfrom", "versionto"}}
+    if isinstance(data, list):
+        return [_public_metadata(item) for item in data]
+    if isinstance(data, str) and ("://" in data or "?" in data):
+        return ""
+    return data
+
+
 def update_item_url(item: dict) -> str:
     for key in (
+        "updateFileUrl",
+        "configurationUpdateFileUrl",
         "downloadUrl",
         "url",
-        "configurationUpdateFileUrl",
-        "updateFileUrl",
         "templateUrl",
         "fileUrl",
     ):
@@ -1033,138 +1055,26 @@ def update_item_url(item: dict) -> str:
     return ""
 
 
+def _safe_filename(value):
+    name = str(value).strip()
+    if name in ("", ".", "..") or any(c in name for c in "/\\:\0\r\n?#"):
+        raise ValueError("Недопустимое имя файла дистрибутива")
+    return name
+
+
 def update_item_filename(item: dict, url: str, fallback: str = "update.zip") -> str:
     for key in ("fileName", "updateFileName", "name"):
-        value = item.get(key)
-        if value:
-            return safe_name(Path(str(value)).name)
-
-    if url:
-        name = Path(url.split("?", 1)[0]).name
-        if name:
-            return safe_name(name)
-
-    return fallback
+        if item.get(key):
+            return _safe_filename(item[key])
+    return _safe_filename(fallback)
 
 
-
-
-def download_url_to_file(
-    url: str,
-    dest: Path,
-    log_func,
-    login: str = "",
-    password: str = "",
-    progress_func=None,
-    progress_label: str = "",
-    download_session=None,
-):
-    """Скачать файл обновления 1С через авторизованную cookie-сессию.
-
-    Проценты не пишем в текстовый лог. Прогресс передаём в progress_func,
-    чтобы GTK показывал его через ProgressBar.
-    """
-    import time
-
-    from core.onec_download_client import OneCDownloadSession
-
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    if tmp.exists():
-        tmp.unlink()
-
-    download_session = download_session or OneCDownloadSession(login, password)
-
-    def progress(percent: int, done: int = 0, total: int = 0, text: str = ""):
-        if progress_func:
-            try:
-                progress_func(percent, done, total, text)
-            except Exception:
-                pass
-
-    log_func(f"Скачивание через requests: {url}")
-    progress(0, 0, 0, progress_label or "Скачивание: подготовка")
-
-    with download_session.get(url, stream=True, timeout=180) as r:
-        content_type = (r.headers.get("Content-Type") or "").lower()
-        total = int(r.headers.get("Content-Length") or 0)
-
-        log_func(f"HTTP статус: {r.status_code}")
-        log_func(f"Итоговый URL: {r.url}")
-        log_func(f"Content-Type: {content_type or '-'}")
-        log_func(f"Content-Length: {total or '-'}")
-
-        if r.status_code >= 400:
-            head = ""
-            try:
-                head = r.text[:1000]
-            except Exception:
-                pass
-            progress(0, 0, total, "Ошибка скачивания")
-            raise RuntimeError(
-                f"HTTP ошибка скачивания: {r.status_code} {r.reason}\n"
-                f"URL: {url}\n"
-                f"Итоговый URL: {r.url}\n"
-                f"Начало ответа:\n{head}"
-            )
-
-        if "text/html" in content_type:
-            head = ""
-            try:
-                head = next(r.iter_content(1000), b"").decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            progress(0, 0, total, "Ошибка: получена HTML-страница")
-            raise RuntimeError(
-                "Вместо файла обновления сервер вернул HTML-страницу. "
-                f"Content-Type: {content_type}\n"
-                f"URL: {url}\n"
-                f"Итоговый URL: {r.url}\n"
-                f"Начало ответа:\n{head}"
-            )
-
-        done = 0
-        last_percent = -1
-        last_ui_update = 0.0
-
-        with tmp.open("wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-
-                f.write(chunk)
-                done += len(chunk)
-
-                if total:
-                    percent = int(done * 100 / total)
-                else:
-                    percent = 0
-
-                now = time.monotonic()
-
-                # В UI обновляем часто, но без спама в лог.
-                if percent != last_percent and (now - last_ui_update >= 0.15 or percent >= 100):
-                    mb_done = done / 1024 / 1024
-                    mb_total = total / 1024 / 1024 if total else 0
-
-                    if total:
-                        text = f"{progress_label or 'Скачивание'}: {percent}% — {mb_done:.1f}/{mb_total:.1f} МБ"
-                    else:
-                        text = f"{progress_label or 'Скачивание'}: {mb_done:.1f} МБ"
-
-                    progress(percent, done, total, text)
-                    last_percent = percent
-                    last_ui_update = now
-
-    tmp.rename(dest)
-
-    validate_downloaded_update_file(dest)
-
-    progress(100, dest.stat().st_size, dest.stat().st_size, f"{progress_label or 'Скачивание'}: файл получен")
-    log_func(f"Файл скачан: {dest}")
-    return dest
+def download_url_to_file(url, dest, log_func, login="", password="", progress_func=None,
+                         progress_label="", download_session=None, expected="", cancel_checker=None):
+    from core.onec_download_client import OneCDownloadSession, save_verified
+    client = download_session or OneCDownloadSession(login, password)
+    return save_verified(lambda: client.get(url), dest, expected=expected,
+                         cancelled=cancel_checker, progress=progress_func)
 
 
 def u1c_config_version_folder(version: str) -> str:
@@ -1234,7 +1144,7 @@ def u1c_config_download_candidate_urls(item: dict, program: str, release: str, p
         if url and url not in result:
             result.append(url)
 
-    # Сначала пробуем URL из update-api и варианты endpoint.
+    # Используем только адрес из update-api.
     for url in u1c_download_url_variants(primary_url):
         add(url)
 
@@ -1242,85 +1152,14 @@ def u1c_config_download_candidate_urls(item: dict, program: str, release: str, p
 
 
 def download_config_update_file_with_fallback(item: dict, program: str, release: str, primary_url: str, dest: Path, login: str, password: str, log_func, progress_func=None):
-    import zipfile
+    url = update_item_url(item) or primary_url
+    if not url:
+        raise RuntimeError("API не выдал ссылку на обновление")
+    downloaded = download_url_to_file(
+        url, dest, log_func, login, password, progress_func=progress_func,
+        expected=item.get("sha256") or item.get("SHA256") or "")
+    return prepare_1c_downloaded_update_file(downloaded, dest, release, log_func)
 
-    from core.onec_download_client import OneCDownloadSession
-
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
-    errors = []
-    candidates = u1c_config_download_candidate_urls(item, program, release, primary_url)
-
-    if not candidates:
-        raise RuntimeError("Нет URL-кандидатов для скачивания обновления.")
-
-    log_func(f"Кандидатов скачивания: {len(candidates)}")
-    download_session = OneCDownloadSession(login, password)
-
-    for candidate in candidates:
-        candidate_name = Path(candidate.split("?", 1)[0]).name
-        if not candidate_name or candidate_name.lower() in ("get", "download"):
-            candidate_name = dest.name
-
-        attempt_dest = dest
-        if candidate_name.lower().endswith((".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz")):
-            attempt_dest = dest.parent / candidate_name
-
-        try:
-            if attempt_dest.exists():
-                try:
-                    validate_downloaded_update_file(attempt_dest)
-                    if attempt_dest.stat().st_size > 1024 * 1024:
-                        log_func(f"Файл уже есть и выглядит нормальным: {attempt_dest}")
-                        return attempt_dest
-                    else:
-                        log_func(f"Файл слишком маленький, перекачиваю: {attempt_dest}")
-                        attempt_dest.unlink()
-                except Exception:
-                    try:
-                        attempt_dest.unlink()
-                    except Exception:
-                        pass
-
-            log_func(f"Пробую скачать: {candidate}")
-            downloaded = download_url_to_file(
-                candidate,
-                attempt_dest,
-                log_func,
-                login,
-                password,
-                progress_func=progress_func,
-                progress_label=f"{program} {release}",
-                download_session=download_session,
-            )
-            downloaded = prepare_1c_downloaded_update_file(downloaded, dest, release, log_func)
-
-            if progress_func:
-                try:
-                    progress_func(100, 0, 0, f"{program} {release}: готово")
-                except Exception:
-                    pass
-            validate_downloaded_update_file(downloaded)
-
-            if downloaded.stat().st_size < 1024 * 1024:
-                raise RuntimeError(f"Скачанный файл подозрительно маленький: {downloaded.stat().st_size} байт")
-
-            log_func(f"Файл обновления скачан: {downloaded}")
-            return downloaded
-
-        except Exception as e:
-            msg = f"{type(e).__name__}: {e}"
-            errors.append(f"{candidate} -> {msg}")
-            log_func(f"Не удалось скачать по этому URL: {msg}")
-
-            try:
-                if attempt_dest.exists() and attempt_dest.stat().st_size < 1024 * 1024:
-                    attempt_dest.unlink()
-            except Exception:
-                pass
-
-    raise RuntimeError("Не удалось скачать файл обновления ни по одному URL.\n" + "\n".join(errors[-10:]))
 
 
 def find_download_url_recursive(obj):
@@ -1391,21 +1230,9 @@ def looks_like_html_download_file(path: Path) -> bool:
 
 
 def validate_downloaded_update_file(path: Path) -> None:
-    path = Path(path)
+    from core.onec_download_client import validate_distribution
+    validate_distribution(Path(path))
 
-    if not path.exists():
-        raise RuntimeError(f"Файл обновления не найден: {path}")
-
-    if path.stat().st_size <= 0:
-        raise RuntimeError(f"Файл обновления пустой: {path}")
-
-    if looks_like_html_download_file(path):
-        head = path.read_text(encoding="utf-8", errors="replace")[:1000]
-        raise RuntimeError(
-            "Вместо файла обновления получена HTML-страница. "
-            f"Файл нельзя использовать как обновление 1С: {path}\n"
-            f"Начало файла:\n{head}"
-        )
 
 
 def is_uuid_value(value: str) -> bool:
@@ -1898,7 +1725,6 @@ LAUNCH_PARAM_CATALOG = [
     ("ОБА", "Вывод", "Записать сообщения в файл", "/Out "),
     ("ОБА", "Вывод", "Не очищать файл /Out перед запуском", "-NoTruncate"),
     ("ОБА", "Аутентификация", "Имя пользователя", "/N "),
-    ("ОБА", "Аутентификация", "Пароль пользователя", "/P "),
     ("ОБА", "Аутентификация", "Разрешить Windows/ОС-аутентификацию", "/WA+"),
     ("ОБА", "Аутентификация", "Запретить Windows/ОС-аутентификацию", "/WA-"),
     ("ОБА", "Сеанс", "Передать параметр конфигурации", "/C "),
@@ -2236,7 +2062,7 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
         from pathlib import Path
 
         roots = [
-            Path("/mnt/DataStore/Updater1C/1c-updates"),
+            Path(str(Path.home() / "Updater1C" / "1c-updates")),
         ]
 
         # Папки, добавленные вручную кнопкой "Выбрать папку шаблонов..."
@@ -2268,19 +2094,19 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
 
         if mft.exists():
             try:
-                txt = mft.read_text(encoding="utf-8", errors="ignore")
+                txt = mft.read_text(encoding="utf-8-sig")
 
                 for line in txt.splitlines():
                     low = line.lower().strip()
 
-                    if low.startswith("name=") or low.startswith("caption="):
+                    if low.startswith("name="):
                         name = line.split("=", 1)[1].strip().strip('"') or name
                     elif low.startswith("version="):
                         version = line.split("=", 1)[1].strip().strip('"')
             except Exception:
                 pass
 
-        if not version:
+        if not version and not mft.exists():
             m = re.search(r"(\d+[._]\d+[._]\d+(?:[._]\d+)?)", str(folder))
 
             if m:
@@ -2288,19 +2114,34 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
 
         return name, version
 
-    def product_group_name(self, folder, name):
-        text = (str(folder) + " " + str(name or "")).lower()
-
-        if "accounting" in text or "бухгалтер" in text:
-            return "1С:Бухгалтерия предприятия", "Бухгалтерия предприятия"
-
-        if "trade" in text or "торгов" in text:
-            return "1С:Управление торговлей", "Управление торговлей"
-
-        if "hrm" in text or "зарплат" in text or "zup" in text:
-            return "1С:Зарплата и управление персоналом", "Зарплата и управление персоналом"
-
-        return "Шаблоны 1С", name or folder.name
+    def product_group_name(self, folder, name, version=""):
+        # A local template label is independent of the service identifier.
+        generation = ".".join(str(version).split(".")[:2])
+        labels = {
+            ('Архив', '1.0'): 'Архив',
+            ('БиблиотекаИнтеграцииС1СДокументооборотом', '1.1'): 'Библиотека интеграции с 1С Документооборотом',
+            ('БиблиотекаСтандартныхПодсистем', '2.3'): 'Библиотека стандартных подсистем',
+            ('БиблиотекаСтандартныхПодсистем', '3.1'): 'Библиотека стандартных подсистем',
+            ('БиблиотекаСтандартныхПодсистем', '3.2'): 'Библиотека стандартных подсистем',
+            ('БухгалтерияПредприятия', '3.0'): 'Бухгалтерия предприятия',
+            ('БухгалтерияПредприятияБазовая', '3.0'): 'Бухгалтерия предприятия Базовая',
+            ('БухгалтерияПредприятияКОРП', '3.0'): 'Бухгалтерия предприятия КОРП',
+            ('ДемонстрационнаяКонфигурацияМобильногоПриложения', '1.0'): 'Демонстрационная конфигурация мобильного приложения',
+            ('ДемонстрационноеПриложение', '1.0'): 'Демонстрационное приложение',
+            ('Договоры', '1.0'): 'Договоры',
+            ('ДокументооборотКОРП', '3.0'): 'Документооборот КОРП',
+            ('ДокументооборотКорп', '2.1'): 'Документооборот КОРП',
+            ('ЗарплатаИУправлениеПерсоналом', '3.1'): 'Зарплата и управление персоналом',
+            ('КомплекснаяАвтоматизация', '2.5'): 'Комплексная автоматизация',
+            ('КонвертацияДанныхРедакция21', '2.1'): 'Конвертация данных',
+            ('УправлениеНебольшойФирмой', '3.0'): 'Управление небольшой фирмой',
+            ('УправлениеПредприятием', '2.5'): 'ERP Управление предприятием',
+            ('УправлениеТорговлей', '11.5'): 'Управление торговлей',
+        }
+        product = labels.get((name, generation))
+        if not product:
+            return "Неопознанный шаблон", name or folder.name
+        return f"{product} {generation}", name
 
     def template_variants(self, folder):
         name, version = self.read_template_meta(folder)
@@ -2378,7 +2219,7 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
                     continue
 
                 try:
-                    product, conf = self.product_group_name(folder, v.get("name") or "")
+                    product, conf = self.product_group_name(folder, v.get("name") or "", v.get("version") or "")
                 except Exception:
                     product, conf = "Шаблоны 1С", v.get("name") or folder.name
 
@@ -2605,12 +2446,13 @@ class BaseDialog(Gtk.Dialog):
         else:
             self.password.set_placeholder_text("")
 
-        self.platform = Ui.entry(self.base.get("platform_version") or "8.3")
+        self.platform = Ui.entry(self.base.get("platform_version") or "")
 
-        self.client_mode = Ui.combo(["Тонкий клиент", "Толстый клиент"])
-        client_mode = self.base.get("client_mode") or "thin"
-        client_caption = "Толстый клиент" if client_mode in ("thick", "Толстый клиент") else "Тонкий клиент"
-        combo_set_values(self.client_mode, ["Тонкий клиент", "Толстый клиент"], client_caption)
+        self.client_mode = Ui.combo([])
+        client_mode = self.base.get("client_mode") or "auto"
+        choices = ["Автоматически", "Тонкий клиент", "Толстый клиент"]
+        caption = {"thick": choices[2], "thin": choices[1]}.get(client_mode, choices[0])
+        combo_set_values(self.client_mode, choices, caption)
 
         self.launch_params = Ui.entry(self.base.get("launch_parameters", ""))
 
@@ -2711,7 +2553,7 @@ class BaseDialog(Gtk.Dialog):
             action = ""
 
         # Создание новой базы из шаблона 1С:
-        # открываем список шаблонов из /mnt/DataStore/Updater1C/1c-updates.
+        # Используем каталог обновлений из настроек.
         if action == "template" and parent is not None and hasattr(parent, "select_1c_template_for_dialog"):
             parent.select_1c_template_for_dialog(self)
             return
@@ -2784,7 +2626,7 @@ class BaseDialog(Gtk.Dialog):
         comment = comment_buf.get_text(start, end, True)
 
         client_caption = combo_get_text(self.client_mode)
-        client_mode = "thick" if client_caption == "Толстый клиент" else "thin"
+        client_mode = client_mode_from_caption(client_caption)
 
         result = dict(self.base)
         kind = combo_get_text(self.kind).strip() or "file"
@@ -2802,7 +2644,7 @@ class BaseDialog(Gtk.Dialog):
             "connect": self.connect.get_text().strip(),
             "template": self.template.get_text().strip(),
             "user": self.user.get_text().strip(),
-            "platform_version": self.platform.get_text().strip() or "8.3",
+            "platform_version": self.platform.get_text().strip(),
             "client_mode": client_mode,
             "launch_parameters": self.launch_params.get_text().strip(),
             "config_name": self.config_name.get_text().strip(),
@@ -3006,6 +2848,8 @@ def platform_distribution_variants(version: str, branch: str, component: str, os
 
     os_low = (os_name or "").lower()
     comp = component or "Все компоненты платформы"
+    if re.search(r"контрольн|sha[- ]?\d|md5|список измен|документаци", t):
+        return False
 
     def add(section, title, code, url=""):
         result.append({
@@ -3135,25 +2979,8 @@ def auth_header_basic(login: str, password: str):
 
 
 def http_get_text_auth(url: str, login: str = "", password: str = "", referer: str = ""):
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }
-    if referer:
-        headers["Referer"] = referer
-    headers.update(auth_header_basic(login, password))
-
-    req = urllib.request.Request(url, headers=headers)
-
-    with urllib.request.urlopen(req, timeout=60) as r:
-        raw = r.read()
-        charset = "utf-8"
-        content_type = r.headers.get("Content-Type") or ""
-        m = re.search(r"charset=([^;]+)", content_type, flags=re.I)
-        if m:
-            charset = m.group(1).strip()
-        return raw.decode(charset, errors="replace")
-
+    from core.onec_releases_client import OneCReleasesClient
+    return OneCReleasesClient(login, password).get(url).text
 
 
 
@@ -3247,6 +3074,8 @@ def platform_link_matches_filters(title: str, component: str, os_name: str, bit6
     t = (title or "").lower()
     os_low = (os_name or "").lower()
     comp = component or "Все компоненты платформы"
+    if re.search(r"контрольн|sha[- ]?\d|md5|список измен|документаци", t):
+        return False
 
     if "windows" in os_low and "windows" not in t:
         return False
@@ -3258,22 +3087,27 @@ def platform_link_matches_filters(title: str, component: str, os_name: str, bit6
     if bit64 and not ("64" in t or "x86_64" in t or "amd64" in t):
         return False
 
-    if arm and "arm" not in t:
+    if not arm and ("arm" in t or "aarch64" in t):
+        return False
+    if not elbrus and ("эльбрус" in t or "e2k" in t):
+        return False
+    if arm and "arm" not in t and "aarch64" not in t:
         return False
 
-    if elbrus and "эльбрус" not in t:
+    if elbrus and "эльбрус" not in t and "e2k" not in t:
         return False
 
     if web_clients and not ("веб" in t or "web" in t):
         return False
 
-    if comp == "Сервер" and "сервер" not in t:
+    if comp == "Сервер" and "сервер" not in t and "server" not in t:
         return False
 
-    if comp == "Тонкий клиент" and "тонкий клиент" not in t:
+    if comp == "Тонкий клиент" and "тонкий клиент" not in t and "thin client" not in t:
         return False
 
-    if comp == "Клиент" and "клиент" not in t:
+    if comp == "Клиент" and (not re.search("клиент|client", t)
+                              or re.search("тонк|thin|сервер|server|веб|web", t)):
         return False
 
     return True
@@ -3443,72 +3277,7 @@ def auth_header_basic(login: str, password: str):
 
 
 def download_platform_file_with_progress(item: dict, dest_dir: Path, login: str, password: str, log_func, unpack=False, delete_after_unpack=False):
-    title = item.get("title") or item.get("name") or "platform"
-    url = item.get("url") or ""
-
-    if not url:
-        log_func(f"ПРОПУСК: для элемента нет URL скачивания: {title}")
-        log_func("Нужно получить ссылку файла с releases.1c.ru/API. Пока элемент добавлен в очередь как выбранный дистрибутив.")
-        return None
-
-    filename = item.get("filename") or Path(url.split("?", 1)[0]).name or (safe_name(title) + ".bin")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / filename
-
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-    }
-    headers.update(auth_header_basic(login, password))
-
-    req = urllib.request.Request(url, headers=headers)
-
-    log_func(f"Скачивание: {title}")
-    log_func(f"URL: {url}")
-    log_func(f"Файл: {dest}")
-
-    with urllib.request.urlopen(req, timeout=120) as r:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        last_percent = -1
-
-        with dest.open("wb") as f:
-            while True:
-                chunk = r.read(1024 * 512)
-                if not chunk:
-                    break
-
-                f.write(chunk)
-                done += len(chunk)
-
-                if total > 0:
-                    percent = int(done * 100 / total)
-                    if percent != last_percent and (percent % 5 == 0 or percent == 100):
-                        last_percent = percent
-                        log_func(f"{title}: {percent}% ({done // 1024 // 1024} / {total // 1024 // 1024} МБ)")
-                else:
-                    mb = done // 1024 // 1024
-                    if mb % 10 == 0:
-                        log_func(f"{title}: скачано {mb} МБ")
-
-    log_func(f"Скачано: {dest}")
-
-    if unpack:
-        unpack_dir = dest_dir / (dest.stem + "_unpacked")
-        unpack_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            shutil.unpack_archive(str(dest), str(unpack_dir))
-            log_func(f"Распаковано: {unpack_dir}")
-
-            if delete_after_unpack:
-                dest.unlink()
-                log_func(f"Архив удален после распаковки: {dest}")
-
-        except Exception as e:
-            log_func(f"Не удалось распаковать архив стандартным способом: {type(e).__name__}: {e}")
-            log_func("Для .rar может потребоваться unar/unrar/7z. Архив оставлен на месте.")
-
-    return dest
+    return download_by_releases_version_file(item, dest_dir, login, password, log_func)
 
 
 
@@ -3636,25 +3405,8 @@ def oneget_release_arg(item: dict):
 
 
 def downloads_v8_auth_diagnostic(login: str, password: str):
-    url = "http://downloads.v8.1c.ru/tmplts/"
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-    }
-    headers.update(auth_header_basic(login, password))
+    raise RuntimeError("Проверяйте доступ через опубликованную ссылку 1С")
 
-    req = urllib.request.Request(url, headers=headers)
-
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            raw = r.read(3000)
-            status = getattr(r, "status", None) or r.getcode()
-            text = raw.decode("utf-8", errors="replace")
-            return True, f"HTTP {status}; ответ: {text[:500].replace(chr(10), ' ')}"
-    except urllib.error.HTTPError as e:
-        body = e.read(1000).decode("utf-8", errors="replace")
-        return False, f"HTTP {e.code}; {body[:500].replace(chr(10), ' ')}"
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
 
 
 def platform_item_has_direct_url(item: dict):
@@ -3786,136 +3538,12 @@ def version_to_underscore(version: str) -> str:
 
 
 
-def downloads_v8_candidate_filenames(item: dict):
-    # Для прямого downloads.v8 используем тот же безопасный список,
-    # чтобы Linux больше не проверял Windows .rar.
-    return releases_version_file_candidate_names(item)
-
 def downloads_v8_candidate_urls(item: dict):
-    version = item.get("version") or extract_release_from_any(item.get("title") or "")
-    vu = version_to_underscore(version)
-    filenames = downloads_v8_candidate_filenames(item)
-
-    prefixes = [
-        f"http://downloads.v8.1c.ru/tmplts/{vu}",
-        f"https://downloads.v8.1c.ru/tmplts/{vu}",
-    ]
-
-    urls = []
-    for prefix in prefixes:
-        for fn in filenames:
-            url = prefix.rstrip("/") + "/" + fn
-            if url not in urls:
-                urls.append(url)
-
-    return urls
+    return [item["downloadUrl"]] if item.get("downloadUrl") else []
 
 
-def probe_direct_download_url(url: str, login: str, password: str):
-    import requests
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 updater1c-linux",
-        "Range": "bytes=0-0",
-    }
-
-    try:
-        r = requests.get(
-            url,
-            auth=(login, password),
-            headers=headers,
-            stream=True,
-            timeout=20,
-            allow_redirects=True,
-        )
-
-        content_type = (r.headers.get("Content-Type") or "").lower()
-        final_url = r.url
-
-        ok = (
-            r.status_code in (200, 206)
-            and "text/html" not in content_type
-            and "login.1c.ru" not in final_url.lower()
-        )
-
-        try:
-            r.close()
-        except Exception:
-            pass
-
-        return ok, r.status_code, final_url, content_type
-
-    except Exception as e:
-        return False, 0, "", f"{type(e).__name__}: {e}"
-
-
-def find_direct_downloads_v8_url(item: dict, login: str, password: str, log_func=None):
-    for url in downloads_v8_candidate_urls(item):
-        ok, status, final_url, content_type = probe_direct_download_url(url, login, password)
-
-        if log_func:
-            log_func(f"Проверяю прямой URL: {url} -> HTTP {status}; {content_type}; final={final_url}")
-
-        if ok:
-            return url
-
-    return ""
-
-
-def download_direct_downloads_v8_url(url: str, dest_dir: Path, login: str, password: str, log_func, fallback_title: str = ""):
-    import requests
-    from urllib.parse import urlparse, unquote
-
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
-    name = Path(unquote(urlparse(url).path)).name
-    if not name:
-        name = safe_name(fallback_title or "platform_download.bin") + ".bin"
-
-    dest = dest_dir / name
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 updater1c-linux",
-    }
-
-    with requests.get(
-        url,
-        auth=(login, password),
-        headers=headers,
-        stream=True,
-        timeout=120,
-        allow_redirects=True,
-    ) as r:
-        if r.status_code >= 400:
-            raise RuntimeError(f"HTTP {r.status_code}: {url}\n{(r.text or '')[:500]}")
-
-        content_type = (r.headers.get("Content-Type") or "").lower()
-        if "text/html" in content_type:
-            head = r.raw.read(500, decode_content=True)
-            raise RuntimeError(f"Вместо архива получен HTML: {content_type}; {head!r}")
-
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        last_percent = -1
-
-        with dest.open("wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-
-                f.write(chunk)
-                done += len(chunk)
-
-                if total:
-                    percent = int(done * 100 / total)
-                    if percent != last_percent and (percent % 5 == 0 or percent == 100):
-                        last_percent = percent
-                        log_func(f"Скачано {percent}% ({done // 1024 // 1024} / {total // 1024 // 1024} МБ)")
-                else:
-                    log_func(f"Скачано {done // 1024 // 1024} МБ")
-
-    log_func(f"Файл скачан: {dest}")
-    return dest
+def find_direct_downloads_v8_url(item, login, password, log_func=None):
+    return item.get("downloadUrl", "")
 
 
 def releases_platform_nick(version: str) -> str:
@@ -3926,197 +3554,6 @@ def releases_platform_nick(version: str) -> str:
 
 
 
-
-
-def releases_version_file_candidate_names(item: dict):
-    version = item.get("version") or extract_release_from_any(item.get("title") or "")
-    vu = version_to_underscore(version)
-    code = str(item.get("code") or "").lower()
-    title = str(item.get("title") or "").lower()
-
-    names = []
-
-    def add(name):
-        if name and name not in names:
-            names.append(name)
-
-    is_linux = "linux" in code or "linux" in title
-    is_windows = "windows" in code or "win" in code or "windows" in title
-    is_macos = "mac" in code or "macos" in title or "mac os" in title
-
-    is_thin = "thin" in code or "тонкий клиент" in title
-    is_server = "server" in code or "сервер" in title
-    is_client = "client" in code or "клиент" in title
-
-    is_deb = "deb" in code or "deb" in title
-    is_rpm = "rpm" in code or "rpm" in title
-
-    if is_linux:
-        if is_deb:
-            if is_thin:
-                add(f"thin.client.deb64_{vu}.tar.gz")
-                add(f"client.deb64_{vu}.tar.gz")
-                add(f"deb64thin_{vu}.tar.gz")
-            elif is_server:
-                add(f"deb64_{vu}.tar.gz")
-                add(f"server.deb64_{vu}.tar.gz")
-            else:
-                add(f"deb64_{vu}.tar.gz")
-                add(f"client.deb64_{vu}.tar.gz")
-        elif is_rpm:
-            if is_thin:
-                add(f"thin.client.rpm64_{vu}.tar.gz")
-                add(f"client.rpm64_{vu}.tar.gz")
-                add(f"rpm64thin_{vu}.tar.gz")
-            elif is_server:
-                add(f"rpm64_{vu}.tar.gz")
-                add(f"server.rpm64_{vu}.tar.gz")
-            else:
-                add(f"rpm64_{vu}.tar.gz")
-                add(f"client.rpm64_{vu}.tar.gz")
-        else:
-            if is_thin:
-                add(f"thin.client.deb64_{vu}.tar.gz")
-                add(f"client.deb64_{vu}.tar.gz")
-                add(f"thin.client.rpm64_{vu}.tar.gz")
-                add(f"client.rpm64_{vu}.tar.gz")
-            elif is_server:
-                add(f"deb64_{vu}.tar.gz")
-                add(f"rpm64_{vu}.tar.gz")
-            else:
-                add(f"deb64_{vu}.tar.gz")
-                add(f"rpm64_{vu}.tar.gz")
-                add(f"thin.client.deb64_{vu}.tar.gz")
-                add(f"thin.client.rpm64_{vu}.tar.gz")
-
-        return names
-
-    if is_windows:
-        if is_thin:
-            add(f"setuptc64_{vu}.rar")
-            add(f"setuptc_{vu}.rar")
-        elif is_server:
-            add(f"windows64_{vu}.rar")
-        elif is_client:
-            add(f"windows64full_{vu}.rar")
-            add(f"windows64_{vu}.rar")
-        else:
-            add(f"windows64full_{vu}.rar")
-            add(f"windows64_{vu}.rar")
-            add(f"windows_{vu}.rar")
-
-        return names
-
-    if is_macos:
-        add(f"clientosx_{vu}.dmg")
-        add(f"macos_{vu}.dmg")
-        return names
-
-    add(f"thin.client.deb64_{vu}.tar.gz")
-    add(f"deb64_{vu}.tar.gz")
-    add(f"thin.client.rpm64_{vu}.tar.gz")
-    add(f"rpm64_{vu}.tar.gz")
-    add(f"setuptc64_{vu}.rar")
-    add(f"windows64_{vu}.rar")
-
-    return names
-
-def releases_version_file_urls(item: dict):
-    from urllib.parse import quote
-
-    version = item.get("version") or extract_release_from_any(item.get("title") or "")
-    vu = version_to_underscore(version)
-    nick = releases_platform_nick(version)
-
-    urls = []
-
-    for fn in releases_version_file_candidate_names(item):
-        rel_path = f"Platform\\{vu}\\{fn}"
-        url = (
-            "https://releases.1c.ru/version_file"
-            + "?nick=" + quote(nick, safe="")
-            + "&ver=" + quote(str(version), safe="")
-            + "&path=" + quote(rel_path, safe="")
-        )
-        if url not in urls:
-            urls.append(url)
-
-    return urls
-
-
-def releases_form_login_session(login: str, password: str, log_func=None):
-    import re
-    import html as _html
-    import requests
-    from urllib.parse import urljoin
-
-    s = requests.Session()
-    s.headers.update({
-        "User-Agent": "Mozilla/5.0 updater1c-linux",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    })
-
-    r = s.get("https://releases.1c.ru", timeout=30, allow_redirects=True)
-    text = r.text or ""
-
-    if log_func:
-        log_func(f"releases.1c.ru start: HTTP {r.status_code}; final={r.url}; len={len(text)}")
-
-    # Если вдруг уже авторизованы.
-    if "login.1c.ru" not in r.url.lower() and "loginForm" not in text:
-        return s
-
-    action = ""
-    execution = ""
-
-    m = re.search(r'<form[^>]+id=["\']loginForm["\'][^>]+action=["\']([^"\']+)["\']', text, re.I | re.S)
-    if not m:
-        m = re.search(r'<form[^>]+action=["\']([^"\']+)["\'][^>]*id=["\']loginForm["\']', text, re.I | re.S)
-    if m:
-        action = _html.unescape(m.group(1))
-
-    m = re.search(r'name=["\']execution["\']\s+value=["\']([^"\']+)["\']', text, re.I)
-    if m:
-        execution = _html.unescape(m.group(1))
-
-    if not action or not execution:
-        raise RuntimeError("Не найдена форма loginForm/execution на странице login.1c.ru")
-
-    post_url = urljoin("https://login.1c.ru", action)
-
-    data = {
-        "inviteCode": "",
-        "inviteType": "",
-        "username": login,
-        "password": password,
-        "rememberMe": "on",
-        "execution": execution,
-        "_eventId": "submit",
-        "geolocation": "",
-        "submit": "Войти",
-    }
-
-    rr = s.post(
-        post_url,
-        data=data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=30,
-        allow_redirects=True,
-    )
-
-    if log_func:
-        log_func(f"login form submit: HTTP {rr.status_code}; final={rr.url}; len={len(rr.text or '')}")
-
-    # Пробуем открыть releases после формы.
-    chk = s.get("https://releases.1c.ru/project/Platform83", timeout=30, allow_redirects=True)
-
-    if log_func:
-        log_func(f"releases check Platform83: HTTP {chk.status_code}; final={chk.url}; len={len(chk.text or '')}")
-
-    if "login.1c.ru/login" in chk.url.lower():
-        raise RuntimeError("После form-login releases.1c.ru снова вернул страницу логина")
-
-    return s
 
 
 def extract_download_distribution_href(page_url: str, html_text: str):
@@ -4135,225 +3572,8 @@ def extract_download_distribution_href(page_url: str, html_text: str):
         if "скачать дистрибутив" in title or "скачать" == title:
             return urljoin(page_url, href)
 
-    # fallback: рядом с текстом.
-    pos = text.lower().find("скачать дистрибутив")
-    if pos >= 0:
-        left = text[max(0, pos - 1200):pos]
-        hrefs = re.findall(r'href=["\']([^"\']+)["\']', left, re.I | re.S)
-        if hrefs:
-            return urljoin(page_url, _html.unescape(hrefs[-1]))
-
     return ""
 
-
-
-
-
-
-
-def score_version_file_link_for_item(item: dict, href: str, label: str) -> int:
-    text = (href + " " + label).lower()
-    code = str(item.get("code") or "").lower()
-    title = str(item.get("title") or "").lower()
-
-    score = 0
-
-    want_linux = "linux" in code or "linux" in title
-    want_windows = "windows" in code or "win" in code or "windows" in title
-    want_deb = "deb" in code or "deb-based" in title or "deb-based" in code
-    want_rpm = "rpm" in code or "rpm-based" in title or "rpm-based" in code
-    want_generic_linux = want_linux and not want_deb and not want_rpm
-    want_thin = "thin" in code or "тонкий клиент" in title
-    want_server = "server" in code or "сервер" in title
-    want_platform = "platform" in code or "технологическая платформа" in title
-    want_x64 = "x64" in code or "64-bit" in title or "64" in code
-
-    is_server_link = any(x in text for x in [
-        "server",
-        "server64",
-        "сервер",
-        "with_all_clients",
-        "all_clients",
-    ])
-
-    is_platform_link = any(x in text for x in [
-        "platform",
-        "технологическая платформа",
-        "windows64full",
-    ])
-
-    is_windows_link = any(x in text for x in [
-        "windows",
-        "setuptc",
-        "windows64",
-        ".rar",
-    ])
-
-    is_linux_link = any(x in text for x in [
-        "linux",
-        "deb",
-        "rpm",
-        "deb64",
-        "rpm64",
-        ".zip",
-        ".tar.gz",
-    ])
-
-    is_deb_link = "deb" in text or "deb64" in text or "deb-based" in text
-    is_rpm_link = "rpm" in text or "rpm64" in text or "rpm-based" in text
-
-    is_thin_link = any(x in text for x in [
-        "thin",
-        "тонкий клиент",
-        "setuptc",
-        "thin.client",
-    ])
-
-    is_client_link = any(x in text for x in [
-        "client",
-        "клиент",
-        "setuptc",
-    ])
-
-    is_arm_link = "arm" in text or "aarch64" in text or "эльбрус" in text
-
-    # ОС.
-    if want_windows:
-        score += 50 if is_windows_link else -200
-        if is_linux_link and not is_windows_link:
-            score -= 300
-
-    if want_linux:
-        score += 50 if is_linux_link else -200
-        if is_windows_link and not is_linux_link:
-            score -= 300
-
-    # DEB/RPM.
-    if want_deb:
-        score += 80 if is_deb_link else -180
-        if is_rpm_link:
-            score -= 250
-
-    if want_rpm:
-        score += 80 if is_rpm_link else -180
-        if is_deb_link:
-            score -= 250
-
-    # Generic Linux: выбран "для Linux", а не DEB/RPM.
-    # Поэтому generic label получает плюс, а DEB/RPM — штраф.
-    if want_generic_linux:
-        label_is_plain_linux = (
-            "для linux" in text
-            and "deb-based" not in text
-            and "rpm-based" not in text
-            and "deb64" not in text
-            and "rpm64" not in text
-        )
-
-        if label_is_plain_linux:
-            score += 160
-
-        if is_deb_link or is_rpm_link:
-            score -= 120
-
-    # Разрядность.
-    if want_x64:
-        score += 20 if any(x in text for x in ["64", "x64", "64-bit"]) else -60
-
-    if want_x64 and is_arm_link:
-        score -= 300
-
-    # Тонкий клиент.
-    if want_thin:
-        score += 100 if is_thin_link else -120
-
-        if is_server_link:
-            score -= 500
-
-        if is_platform_link and not is_thin_link:
-            score -= 400
-
-        if want_windows and "setuptc" in text:
-            score += 220
-
-        if want_linux and "thin.client" in text and not want_generic_linux:
-            score += 220
-
-    # Сервер.
-    if want_server:
-        score += 120 if is_server_link else -120
-        if is_thin_link and not is_server_link:
-            score -= 200
-
-    # Платформа.
-    if want_platform:
-        score += 120 if is_platform_link or is_server_link else -80
-
-    if not want_thin and "client" in code:
-        score += 70 if is_client_link else 0
-
-    return score
-
-
-def discover_releases_version_file_urls(session, item: dict, log_func=None):
-    import re
-    import html as _html
-    from urllib.parse import urljoin
-
-    version = item.get("version") or extract_release_from_any(item.get("title") or "")
-    nick = releases_platform_nick(version)
-
-    page_url = f"https://releases.1c.ru/version_files?nick={nick}&ver={version}"
-
-    try:
-        r = session.get(page_url, timeout=40, allow_redirects=True)
-    except Exception as e:
-        if log_func:
-            log_func(f"Не удалось открыть список файлов релиза: {type(e).__name__}: {e}")
-        return []
-
-    body = r.text or ""
-
-    if log_func:
-        log_func(f"Список файлов релиза получен: HTTP {r.status_code}; len={len(body)}")
-
-    if "login.1c.ru/login" in r.url.lower():
-        if log_func:
-            log_func("Список файлов релиза вернул форму входа.")
-        return []
-
-    links = []
-
-    for m in re.finditer(r'<a\b[^>]*href=["\']([^"\']*version_file[^"\']+)["\'][^>]*>(.*?)</a>', body, re.I | re.S):
-        href = _html.unescape(m.group(1) or "")
-        raw_label = m.group(2) or ""
-        label = re.sub(r"<[^>]+>", " ", raw_label, flags=re.S)
-        label = _html.unescape(re.sub(r"\s+", " ", label).strip())
-        full = urljoin(r.url, href)
-
-        score = score_version_file_link_for_item(item, full, label)
-
-        if score > 0:
-            links.append((score, full, label))
-
-    links.sort(key=lambda x: x[0], reverse=True)
-
-    if log_func and links:
-        log_func("Лучшие кандидаты из списка релиза:")
-        for score, full, label in links[:3]:
-            log_func(f"  score={score}; {label}")
-
-    result = []
-    seen = set()
-
-    for score, full, label in links:
-        if full in seen:
-            continue
-
-        seen.add(full)
-        result.append(full)
-
-    return result
 
 def filename_from_content_disposition(headers) -> str:
     import re
@@ -4384,28 +3604,11 @@ def filename_from_content_disposition(headers) -> str:
 
 
 def config_project_nick(program: str) -> str:
-    """Сопоставление кода update-api с nick проекта releases.1c.ru."""
-    key = re.sub(r"[^A-Za-z0-9]", "", str(program or "")).casefold()
-    mapping = {
-        "accounting": "Accounting30",
-        "accountingbase": "Accounting30",
-        "accountingcorp": "Accounting30",
-        "trade": "Trade110",
-        "tradebase": "Trade110",
-        "retail": "Retail20",
-        "retailbase": "Retail20",
-        "hrm": "HRM30",
-        "hrmbase": "HRM30",
-        "hrmcorp": "HRM30",
-        "documentmanagement": "DocumentManagement20",
-        "docmng": "DocumentManagement20",
-        "enterprise20": "EnterpriseERP20",
-        "enterpriseerp20": "EnterpriseERP20",
-        "erp": "EnterpriseERP20",
-        "smallbusiness": "SmallBusiness30",
-        "smallbusinessbase": "SmallBusiness30",
-    }
-    return mapping.get(key, str(program or "").strip())
+    """Only explicit, edition-specific catalog entries for full distributions."""
+    projects = {"Accounting": "Accounting30", "Trade": "Trade110", "HRM": "HRM30"}
+    if program not in projects:
+        raise ValueError("Проект полной поставки для этой редакции не подтверждён")
+    return projects[program]
 
 
 def download_by_releases_version_file(
@@ -4418,148 +3621,20 @@ def download_by_releases_version_file(
     cancel_checker=None,
     project_nick: str = "",
 ):
-    import requests
-    from urllib.parse import urlparse, unquote
-
-    def is_cancelled():
-        try:
-            return bool(cancel_checker and cancel_checker())
-        except Exception:
-            return False
-
-    # Используем тот же ticket/cookie-контур, что и список версий. Старый
-    # прямой form-login давал ложные 401/HTML вместо файла на releases.1c.ru.
     from core.onec_releases_client import OneCReleasesClient
-    version = item.get("version") or extract_release_from_any(item.get("title") or "")
+    version = item.get("version", "")
     client = OneCReleasesClient(login, password, project_nick or releases_platform_nick(version))
-    client._ensure_auth()
-    s = client.session
+    page = item.get("versionFileUrl") or item.get("url") or ""
+    if not page or not version or client._version_link(page, "version_file") != version:
+        raise ValueError("Выберите опубликованный файл из списка релиза.")
+    response = client.get(page)
+    url = extract_download_distribution_href(response.url, response.text)
+    if not url:
+        raise RuntimeError("Сервис не выдал ссылку на дистрибутив.")
+    dest = Path(dest_dir) / _safe_filename(item.get("fileName", ""))
+    return download_url_to_file(url, dest, log_func, login, password, progress_func,
+                                expected=item.get("sha256", ""), cancel_checker=cancel_checker)
 
-    if project_nick:
-        guessed_urls = []
-        discovered_urls = [
-            candidate.get("url")
-            for candidate in client.version_files(version)
-            if isinstance(candidate, dict) and candidate.get("url")
-        ]
-    else:
-        guessed_urls = releases_version_file_urls(item)
-        discovered_urls = discover_releases_version_file_urls(s, item, log_func)
-
-    urls = []
-    for url in discovered_urls + guessed_urls:
-        if url not in urls:
-            urls.append(url)
-
-    for page_url in urls:
-        if is_cancelled():
-            raise RuntimeError("Операция отменена пользователем")
-
-        page_file_name = filename_from_version_file_url(page_url)
-        log_func(f"Проверяю файл релиза: {page_file_name or page_url.split('/version_file?', 1)[-1]}")
-
-        r = s.get(page_url, timeout=40, allow_redirects=True)
-        html_text = r.text or ""
-
-        if r.status_code == 404:
-            continue
-
-        if "login.1c.ru/login" in r.url.lower():
-            log_func("Страница файла вернула форму входа, пробую следующий кандидат.")
-            continue
-
-        href = extract_download_distribution_href(r.url, html_text)
-
-        if not href:
-            continue
-
-        log_func("Ссылка скачивания найдена. Начинаю загрузку...")
-
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
-        # Главное исправление:
-        # dl04/dl05 URL выглядит как /public/file/get/<uuid>, поэтому имя файла
-        # нужно брать из исходного version_file path=...
-        name = page_file_name
-
-        with s.get(href, stream=True, timeout=180, allow_redirects=True) as rr:
-            if rr.status_code >= 400:
-                raise RuntimeError(f"HTTP {rr.status_code}: {href}\n{(rr.text or '')[:500]}")
-
-            content_type = (rr.headers.get("Content-Type") or "").lower()
-
-            if "text/html" in content_type:
-                head = rr.raw.read(500, decode_content=True)
-                raise RuntimeError(f"Вместо архива получен HTML: {content_type}; {head!r}")
-
-            if not name:
-                name = filename_from_content_disposition(rr.headers)
-
-            if not name:
-                parsed_name = Path(unquote(urlparse(href).path)).name
-                if parsed_name and "." in parsed_name and parsed_name.lower() not in ("get", "download"):
-                    name = parsed_name
-
-            if not name:
-                # Последний fallback только для неизвестного файла.
-                name = safe_name(item.get("title") or "platform") + ".bin"
-
-            log_func(f"Имя файла релиза: {name}")
-
-            dest = dest_dir / name
-            part = dest.with_name(dest.name + ".part")
-
-            if part.exists():
-                try:
-                    part.unlink()
-                except Exception:
-                    pass
-
-            total = int(rr.headers.get("Content-Length") or 0)
-            done = 0
-            last_percent = -1
-
-            if progress_func:
-                progress_func(0, done, total, "Начало скачивания")
-
-            try:
-                with part.open("wb") as f:
-                    for chunk in rr.iter_content(chunk_size=1024 * 1024):
-                        if is_cancelled():
-                            raise RuntimeError("Операция отменена пользователем")
-
-                        if not chunk:
-                            continue
-
-                        f.write(chunk)
-                        done += len(chunk)
-
-                        if total:
-                            percent = int(done * 100 / total)
-                            if progress_func and percent != last_percent:
-                                progress_func(percent, done, total, f"{percent}%")
-                                last_percent = percent
-                        else:
-                            if progress_func:
-                                progress_func(0, done, total, f"{done // 1024 // 1024} МБ")
-
-                part.replace(dest)
-
-            except Exception:
-                try:
-                    if part.exists():
-                        part.unlink()
-                except Exception:
-                    pass
-                raise
-
-        if progress_func:
-            progress_func(100, done, total, "100%")
-
-        log_func(f"Файл скачан: {dest}")
-        return dest
-
-    return None
 
 
 def download_full_configuration_distribution(
@@ -4629,7 +3704,7 @@ def default_platform_download_dir_from_config(config=None):
             return str(Path(value).expanduser())
     except Exception:
         pass
-    return "/mnt/DataStore/Updater1C/1c-platforms"
+    return str(Path.home() / "Updater1C" / "1c-platforms")
 
 
 
@@ -4747,61 +3822,20 @@ def archive_output_folder_name(path_value) -> str:
 
 
 def unpack_platform_archive(archive: Path, unpack_dir: Path, log_func=None):
-    import shutil
-    import subprocess
-
-    archive = Path(archive)
-    unpack_dir = Path(unpack_dir)
-
-    def log(msg):
-        if log_func:
-            log_func(msg)
-
-    if not is_supported_archive_for_unpack(archive):
-        make_executable_if_needed(archive, log)
-        log(f"Распаковка пропущена: файл не является архивом ({archive.name})")
+    from core.onec_download_client import validate_distribution
+    kind = validate_distribution(Path(archive))
+    target = Path(unpack_dir)
+    if kind not in ("tar", "zip"):
         return None
+    target.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if kind == "zip":
+        unpack_1c_zip_preserve_encoding(archive, target, log_func)
+    else:
+        import tarfile
+        with tarfile.open(archive, "r:*") as package:
+            package.extractall(target, filter="data")
+    return target
 
-    name_lower = archive.name.lower()
-
-    if unpack_dir.exists():
-        shutil.rmtree(unpack_dir)
-
-    unpack_dir.mkdir(parents=True, exist_ok=True)
-
-    if name_lower.endswith(".rar"):
-        # В GNOME двойной клик обычно идет через file-roller / backend файлового менеджера.
-        # Поэтому сначала используем file-roller — он у тебя руками распаковывает этот RAR.
-        file_roller = shutil.which("file-roller")
-
-        if file_roller:
-            log("Распаковка RAR через file-roller...")
-            cmd = [file_roller, "--extract-to", str(unpack_dir), str(archive)]
-            r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-            if r.returncode == 0:
-                return unpack_dir
-
-            log(f"file-roller не смог распаковать RAR: exit={r.returncode}; {r.stdout[-800:]}")
-
-        seven_zz = shutil.which("7zz")
-
-        if seven_zz:
-            log("Распаковка RAR через 7zz...")
-            cmd = [seven_zz, "x", "-y", f"-o{unpack_dir}", str(archive)]
-            r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-            if r.returncode == 0:
-                return unpack_dir
-
-            log(f"7zz не смог распаковать RAR: exit={r.returncode}; {r.stdout[-800:]}")
-
-        # Старый 7z/p7zip специально не используем: он уже дал Unsupported Method.
-        log("RAR не распакован автоматически. Архив оставлен без удаления.")
-        return None
-
-    shutil.unpack_archive(str(archive), str(unpack_dir))
-    return unpack_dir
 
 class PlatformDownloadDialog(Gtk.Dialog):
     def __init__(self, parent):
@@ -4893,7 +3927,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
         dir_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         dir_box.pack_start(Ui.label("Скачивать сюда"), False, False, 0)
-        self.download_dir = Ui.entry("/mnt/DataStore/Updater1C/1c-platforms")
+        self.download_dir = Ui.entry(str(Path.home() / "Updater1C" / "1c-platforms"))
         dir_box.pack_start(self.download_dir, True, True, 0)
         dir_box.pack_start(Gtk.Button(label="..."), False, False, 0)
         open_btn = Gtk.Button(label="Открыть")
@@ -4964,6 +3998,8 @@ class PlatformDownloadDialog(Gtk.Dialog):
             pass
 
         def finish(versions, error=""):
+            if branch != self.selected_branch:
+                return False
             self.available_store.clear()
             if error:
                 self.available_store.append([f"Ошибка releases.1c.ru: {error}"])
@@ -5022,49 +4058,45 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
 
     def fill_available_distributions_for_version(self, version):
-        """
-        ВАЖНО:
-        Здесь нельзя синхронно ходить на releases.1c.ru, иначе GTK зависает.
-        Поэтому список пакетов для выбора формируем локально, быстро.
-        Реальный versionFileUrl/downloadUrl ищется позже — при нажатии "Скачать",
-        уже в фоновом потоке.
-        """
         self.available_store.clear()
         self.available_meta.clear()
+        self._file_request = request_id = object()
+        filters = (self.component.get_active_text(), self.os_combo.get_active_text(),
+                   self.bit64.get_active(), self.arm.get_active(), self.elbrus.get_active(),
+                   self.web_clients.get_active())
+        owner = self.get_transient_for()
+        login = owner.settings.get("its_login", "")
+        password = owner.get_its_password_for_update()
+        branch = self.selected_branch
+        self.available_store.append(["Загрузка опубликованных файлов…"])
 
-        component = self.component.get_active_text() or "Все компоненты платформы"
-        os_name = self.os_combo.get_active_text() or "Linux"
-        branch = self.selected_branch or ("8.5" if str(version).startswith("8.5.") else "8.3")
+        def finish(items, error=""):
+            if self._file_request is not request_id or self.selected_branch != branch:
+                return False
+            self.available_store.clear()
+            for item in items:
+                title = item["title"]
+                if item["fileName"] and platform_link_matches_filters(title + " " + item["fileName"], *filters):
+                    caption = f"{title} — {item['fileName']}"
+                    self.available_meta[caption] = item
+                    self.available_store.append([caption])
+            if not self.available_meta:
+                self.available_store.append([error or "Нет файлов для выбранных фильтров"])
+            return False
 
-        items = platform_distribution_variants(
-            version=version,
-            branch=branch,
-            component=component,
-            os_name=os_name,
-            bit64=self.bit64.get_active(),
-            arm=self.arm.get_active(),
-            elbrus=self.elbrus.get_active(),
-            web_clients=self.web_clients.get_active(),
-        )
+        def work():
+            try:
+                client = make_releases_platform_client(login, password, branch)
+                GLib.idle_add(finish, client.version_files(version))
+            except Exception as error:
+                GLib.idle_add(finish, [], f"Ошибка каталога: {error}")
 
-        if not items:
-            self.available_store.append([f"Нет элементов для выбранных фильтров: {version}"])
-            return
-
-        current_section = ""
-
-        for item in items:
-            section = item.get("section") or ""
-            if section and section != current_section:
-                current_section = section
-                self.available_store.append([f"▸ {section}"])
-
-            title = item["title"]
-            self.available_store.append([title])
-            self.available_meta[title] = item
+        threading.Thread(target=work, daemon=True).start()
 
     def add_item_to_queue(self, item):
         title = item.get("title") or ""
+        if title and item.get("fileName"):
+            title = f"{item.get('version', '')} {title} — {item['fileName']}"
         if not title:
             return
 
@@ -5172,7 +4204,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
         def op(**kwargs):
             try:
                 if parent is not None and hasattr(parent, "set_current_operation"):
-                    GLib.idle_add(parent.set_current_operation, **kwargs)
+                    GLib.idle_add(lambda: (parent.set_current_operation(**kwargs), False)[1])
             except Exception:
                 pass
 
@@ -5239,7 +4271,11 @@ class PlatformDownloadDialog(Gtk.Dialog):
                 op(step="Ошибка", status="нет логина/пароля ИТС")
                 return
 
-            dest_dir.mkdir(parents=True, exist_ok=True)
+            failed = False
+            if dest_dir.resolve() != dest_dir.absolute():
+                log("Недопустимая ссылка в каталоге загрузки")
+                op(step="Ошибка", status="ошибка")
+                return
 
             for i, original_item in enumerate(items, 1):
                 item = dict(original_item)
@@ -5250,7 +4286,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                     log("Операция отменена пользователем.")
                     progress(0, 0, 0, "Отменено")
                     op(action="Скачивание платформы", status="отменено")
-                    break
+                    return
 
                 log("")
                 log(f"[{i}/{len(items)}] {title}")
@@ -5283,27 +4319,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                     log(f"releases.1c.ru/version_file не сработал: {type(e).__name__}: {e}")
 
                 if archive is None:
-                    try:
-                        log("Пробую прямой подбор файла на downloads.v8.1c.ru/tmplts...")
-                        direct_v8_url = find_direct_downloads_v8_url(item, login, password, log)
-
-                        if direct_v8_url:
-                            log("Прямая ссылка найдена. Начинаю загрузку...")
-                            archive = download_direct_downloads_v8_url(
-                                direct_v8_url,
-                                dest_dir,
-                                login,
-                                password,
-                                log,
-                                str(title),
-                            )
-                        else:
-                            log("Прямой URL на downloads.v8.1c.ru не найден.")
-
-                    except Exception as e:
-                        log(f"Прямое скачивание downloads.v8.1c.ru не удалось: {type(e).__name__}: {e}")
-
-                if archive is None:
+                    failed = True
                     log(f"ОШИБКА: не удалось скачать элемент: {title}")
                     progress(0, 0, 0, "Ошибка скачивания")
                     op(action="Скачивание", status="ошибка")
@@ -5323,23 +4339,15 @@ class PlatformDownloadDialog(Gtk.Dialog):
                             temp_unpack_dir = archive.parent / (archive.name + "_unpack_tmp")
                             final_unpack_dir = archive.parent / archive_output_folder_name(archive)
 
+                            if final_unpack_dir.exists() or final_unpack_dir.is_symlink():
+                                raise FileExistsError("Папка распаковки уже существует")
                             result_dir = unpack_platform_archive(archive, temp_unpack_dir, log)
-
-                            if result_dir:
-                                if delete_after:
-                                    archive.unlink()
-                                    log(f"Архив удален после распаковки: {archive}")
-
-                                if final_unpack_dir.exists():
-                                    import shutil
-                                    if final_unpack_dir.is_dir():
-                                        shutil.rmtree(final_unpack_dir)
-                                    else:
-                                        final_unpack_dir.unlink()
-
-                                temp_unpack_dir.rename(final_unpack_dir)
-
-                                log(f"Распаковано: {final_unpack_dir}")
+                            if not result_dir:
+                                raise ValueError("Неподдерживаемый тип архива")
+                            temp_unpack_dir.rename(final_unpack_dir)
+                            if delete_after:
+                                archive.unlink()
+                            log(f"Распаковано: {final_unpack_dir}")
 
                             op(action="Распаковка", status="готово")
                         else:
@@ -5350,9 +4358,14 @@ class PlatformDownloadDialog(Gtk.Dialog):
                     except Exception as e:
                         log(f"Не удалось распаковать архив: {type(e).__name__}: {e}")
                         op(action="Распаковка", status="ошибка")
+                        failed = True
+                        continue
 
                 progress(100, 0, 0, "Готово")
 
+            if failed or self.is_download_cancelled():
+                op(action="Скачивание платформы", status="отменено" if self.is_download_cancelled() else "завершено с ошибками")
+                return
             log("Скачивание платформы: завершено")
             log(f"Папка с файлами платформы: {dest_dir}")
             op(step="Завершено", action="Скачивание платформы", status="готово")
@@ -5475,24 +4488,13 @@ class MainWindow(Gtk.Window):
         self.set_position(Gtk.WindowPosition.CENTER)
 
         self.config_path = find_config_file()
-        self.config = load_json(self.config_path, {})
-        # UPDATER1C_EMPTY_BASE_LIST_LOAD_FILTER_20260710
-        _stored_bases = self.config.get("bases", [])
-        if not isinstance(_stored_bases, list):
-            _stored_bases = []
-
-        self.bases = [
-            base
-            for base in _stored_bases
-            if u1c_base_record_is_available(base)
-        ]
-
-        if len(self.bases) != len(_stored_bases):
-            self.config["bases"] = self.bases
-            try:
-                save_json(self.config_path, self.config)
-            except Exception:
-                pass
+        self.config = json.loads(self.config_path.read_text(encoding="utf-8-sig")) if self.config_path.exists() else {}
+        from u1c_ibases_bidirectional import recover_pending
+        if recover_pending(self.config):
+            save_json(self.config_path, self.config)
+        self.bases = self.config.get("bases", [])
+        if not isinstance(self.bases, list) or not all(isinstance(b, dict) for b in self.bases):
+            raise ValueError("Повреждён список баз в настройках")
         self.settings = self.config.get("settings", {})
 
         self.connect("destroy", Gtk.main_quit)
@@ -5641,6 +4643,10 @@ class MainWindow(Gtk.Window):
         self.base_tree = Gtk.TreeView(model=self.base_store)
         self.base_tree.get_selection().set_mode(Gtk.SelectionMode.SINGLE)
         self.base_tree.set_reorderable(True)
+        self._loading_bases_tree = False
+        self.base_tree.connect_after("drag-end", self._finish_reorder)
+        for signal_name in ("delete-event", "destroy"):
+            self.connect(signal_name, self._finish_reorder)
         self.base_tree.get_selection().connect("changed", self.on_base_selection_changed)
         self.base_tree.connect("button-press-event", self.on_base_tree_double_click_press)
         self.base_tree.connect("button-press-event", self.on_base_tree_button_press)
@@ -5709,6 +4715,9 @@ class MainWindow(Gtk.Window):
 
 
     def _load_bases_tree(self):
+        if getattr(self, "_tree_save_scheduled", 0):
+            GLib.source_remove(self._tree_save_scheduled)
+            self._tree_save_scheduled = 0
         self._loading_bases_tree = True
         self.base_store.clear()
 
@@ -5725,7 +4734,7 @@ class MainWindow(Gtk.Window):
                 b.get("config_synonym") or b.get("config_name", ""),
                 b.get("config_version", ""),
                 b.get("connect", ""),
-                b.get("platform_version", "8.3"),
+                b.get("platform_version", ""),
                 b.get("db_type", ""),
                 int(idx),
             ])
@@ -5756,6 +4765,11 @@ class MainWindow(Gtk.Window):
                 if not isinstance(b, dict):
                     continue
 
+                if b.get("is_group") or b.get("kind") == "group":
+                    group = "/".join(filter(None, [b.get("group"), b["name"]]))
+                    explicit = get_group_iter(group)
+                    self.base_store[explicit][8] = -idx - 2
+                    continue
                 group = b.get("group") or "Без группы"
                 parent = get_group_iter(group)
                 append_base(parent, b, idx)
@@ -5855,7 +4869,11 @@ class MainWindow(Gtk.Window):
             return
 
         model.swap(tree_iter, target)
-        self.save_bases_order_from_tree()
+        try:
+            self.save_bases_order_from_tree()
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._report_order_error(exc)
+            return
 
         try:
             self.base_tree.get_selection().select_iter(tree_iter)
@@ -5902,7 +4920,11 @@ class MainWindow(Gtk.Window):
             return
 
         model.swap(tree_iter, target)
-        self.save_bases_order_from_tree()
+        try:
+            self.save_bases_order_from_tree()
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._report_order_error(exc)
+            return
 
         try:
             self.base_tree.get_selection().select_iter(tree_iter)
@@ -5914,24 +4936,37 @@ class MainWindow(Gtk.Window):
         except Exception:
             pass
 
-    def on_base_tree_structure_changed(self, *args):
-        if getattr(self, "_loading_bases_tree", False):
-            return False
+    def _report_order_error(self, exc):
+        msg = f"Порядок не сохранён. {exc}"
+        self._append_log(msg)
+        self.base_tree.set_tooltip_text(msg)
+        if hasattr(self, "bases_status"):
+            self.bases_status.set_text(msg)
 
-        if getattr(self, "_tree_save_scheduled", False):
-            return False
+    def _finish_reorder(self, *_):
+        try:
+            self.flush_pending_tree_order()
+        except Exception as error:
+            self._report_order_error(error)
+            return True
+        return False
 
-        self._tree_save_scheduled = True
+    def on_base_tree_structure_changed(self, *_):
+        if not self._loading_bases_tree and not self._tree_save_scheduled:
+            self._tree_save_scheduled = GLib.idle_add(self._persist_tree_idle)
+        return False
 
-        def do_save():
-            self._tree_save_scheduled = False
-            try:
-                self.save_bases_order_from_tree()
-            except Exception as e:
-                self._append_log(f"Не удалось сохранить порядок после перемещения: {type(e).__name__}: {e}")
-            return False
+    def _persist_tree_idle(self):
+        self._tree_save_scheduled = 0
+        try:
+            self.save_bases_order_from_tree()
+        except Exception as error:
+            self._report_order_error(error)
+        return False
 
-        GLib.timeout_add(350, do_save)
+    def flush_pending_tree_order(self, *_):
+        if getattr(self, "_tree_save_scheduled", 0):
+            return self.save_bases_order_from_tree()
         return False
 
     def group_path_for_iter(self, tree_iter):
@@ -5960,18 +4995,9 @@ class MainWindow(Gtk.Window):
         except Exception:
             old_index = -1
 
-        if old_index >= 0 and old_index < len(self.bases):
-            item = dict(self.bases[old_index])
-        else:
-            item = {}
-
-        item["name"] = str(self.base_store[tree_iter][1] or "")
-        item["kind"] = str(self.base_store[tree_iter][2] or "")
-        item["config_synonym"] = str(self.base_store[tree_iter][3] or "")
-        item["config_version"] = str(self.base_store[tree_iter][4] or "")
-        item["connect"] = str(self.base_store[tree_iter][5] or "")
-        item["platform_version"] = str(self.base_store[tree_iter][6] or "")
-        item["db_type"] = str(self.base_store[tree_iter][7] or "")
+        if not 0 <= old_index < len(self.bases):
+            raise ValueError("Устаревший индекс базы")
+        item = dict(self.bases[old_index])
         item["group"] = self.group_path_for_iter(tree_iter)
 
         try:
@@ -5989,23 +5015,22 @@ class MainWindow(Gtk.Window):
 
         while child is not None:
             if self.is_group_iter(child):
+                code = int(self.base_store[child][8])
+                if code < -1:
+                    group = dict(self.bases[-code - 2])
+                    parent_path = self.group_path_for_iter(child)
+                    group["group"] = "" if parent_path == "Без группы" else parent_path
+                    self.base_store[child][8] = -len(result) - 2
+                    result.append(group)
                 self.collect_bases_from_tree(child, result)
             else:
+                if self.base_store.iter_has_child(child):
+                    raise ValueError("У строки базы не может быть дочерних записей")
                 result.append(self.row_to_base_dict(child, len(result)))
 
             child = self.base_store.iter_next(child)
 
         return result
-
-    def backup_config_before_reorder(self):
-        try:
-            src = Path(self.config_path)
-            if src.exists():
-                dst = src.with_suffix(src.suffix + ".before_tree_reorder_backup")
-                if not dst.exists():
-                    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-        except Exception:
-            pass
 
     def save_bases_order_from_tree(self):
         # UPDATER1C_FIX_1_2_22_ORDER_SAVE
@@ -6014,42 +5039,39 @@ class MainWindow(Gtk.Window):
         if getattr(self, "_saving_bases_order", False):
             return
 
+        old_bases = self.bases
+        if self._tree_save_scheduled:
+            GLib.source_remove(self._tree_save_scheduled)
+            self._tree_save_scheduled = 0
         self._saving_bases_order = True
         try:
-            self.backup_config_before_reorder()
-
             new_bases = self.collect_bases_from_tree()
-            if self.bases and not new_bases:
-                raise RuntimeError(
-                    "Нельзя сохранить пустой список вместо существующих баз"
-                )
+            from collections import Counter
+            from u1c_ibases_bidirectional import _local_key
+            if Counter(map(_local_key, old_bases)) != Counter(map(_local_key, new_bases)):
+                raise ValueError("Неполное перемещение. Список восстановлен.")
+            if any(a.get("group") != b.get("group") for a, b in zip(old_bases, new_bases)):
+                self.commit_base_changes(new_bases)
+            else:
+                self.bases = new_bases
+                self.config["bases"] = self.bases
+                if not self.save_config_safe():
+                    raise OSError("Ошибка записи настроек")
 
-            self.bases = new_bases
-            self.config["bases"] = self.bases
-            self.save_config_safe()
-
-            # Контроль именно файла, из которого список загрузится после рестарта.
+            # Проверка записи включает идентификаторы профилей и исходные маски.
             import json
             saved = json.loads(
                 Path(self.config_path).read_text(encoding="utf-8")
             ).get("bases") or []
 
-            def key(items):
-                return [
-                    (
-                        str(x.get("name") or ""),
-                        str(x.get("group") or ""),
-                        str(x.get("kind") or x.get("type") or ""),
-                        str(x.get("connect") or ""),
-                    )
-                    for x in items
-                    if isinstance(x, dict)
-                ]
-
-            if key(saved) != key(self.bases):
-                raise RuntimeError(
-                    "Порядок в config.json не совпал с порядком дерева"
-                )
+            if saved != self.bases:
+                raise RuntimeError("Настройки изменились при сохранении дерева")
+        except Exception:
+            if "_pending_v8i" not in self.config:
+                self.bases = old_bases
+                self.config["bases"] = old_bases
+            self._load_bases_tree()
+            raise
         finally:
             self._saving_bases_order = False
 
@@ -6285,7 +5307,7 @@ class MainWindow(Gtk.Window):
                 "name": vals.get("name") or "",
                 "kind": vals.get("kind") or "file",
                 "connect": vals.get("connect") or "",
-                "platform_version": vals.get("platform") or "8.*",
+                "platform_version": vals.get("platform") or "",
                 "db_type": vals.get("db") or "",
             }
 
@@ -6327,206 +5349,20 @@ class MainWindow(Gtk.Window):
         base_name="",
         config_version="",
     ):
-        # Определяет programName update-api с учетом Базовая/ПРОФ/КОРП.
-        raw = " ".join(
-            str(value or "")
-            for value in (
-                config_name,
-                config_synonym,
-                base_name,
-            )
-        )
-        hay = raw.casefold().replace("ё", "е")
-        compact = re.sub(r"[^0-9a-zа-я]+", "", hay)
-
-        match = re.match(r"\s*(\d+)", str(config_version or ""))
-        major = int(match.group(1)) if match else 0
-
-        is_basic = any(
-            token in compact
-            for token in ("базовая", "базовый", "base")
-        )
-        is_corp = any(
-            token in compact
-            for token in ("корп", "corp")
-        )
-
-        # БГУ раньше общей бухгалтерии.
-        if any(
-            token in compact
-            for token in (
-                "бухгалтериягосударственногоучреждения",
-                "stateaccounting",
-            )
-        ):
-            if is_basic:
-                return "StateAccountingBase"
-            if is_corp:
-                return "StateAccountingCorp"
-            return "StateAccounting"
-
-        # Бухгалтерия предприятия.
-        if any(
-            token in compact
-            for token in (
-                "бухгалтерияпредприятия",
-                "accounting",
-            )
-        ):
-            if is_basic or "accountingbase" in compact:
-                return "AccountingBase"
-            if is_corp or "бухгалтерияпредприятиякорп" in compact:
-                return "AccountingCorp"
-            return "Accounting"
-
-        # ЗКГУ раньше общей ЗУП.
-        if any(
-            token in compact
-            for token in (
-                "зарплатаикадрыгосударственногоучреждения",
-                "зарплатакадрыгосударственногоучреждения",
-                "statehrm",
-            )
-        ):
-            return "StateHRM"
-
-        # ЗУП.
-        if any(
-            token in compact
-            for token in (
-                "зарплатаиуправлениеперсоналом",
-                "зарплатауправлениеперсоналом",
-                "зуп",
-                "hrm",
-            )
-        ):
-            if is_basic or "hrmbase" in compact:
-                return "HRMBase"
-            if is_corp or "hrmcorp" in compact:
-                return "HRMCorp"
-            return "HRM"
-
-        # Документооборот государственного учреждения.
-        if any(
-            token in compact
-            for token in (
-                "документооборотгосударственногоучреждения",
-                "budgetdocmng",
-            )
-        ):
-            return "BudgetDocMng"
-
-        # Документооборот.
-        if any(
-            token in compact
-            for token in (
-                "документооборот",
-                "docmng",
-                "documentmanagement",
-            )
-        ):
-            if is_corp:
-                if (
-                    "docmngcorp3" in compact
-                    or "редакция30" in compact
-                    or "ред30" in compact
-                    or major >= 3
-                ):
-                    return "DocMngCorp3"
-                return "DocMngCorp"
-            return "DocMng"
-
-        # Управление торговлей.
-        if any(
-            token in compact
-            for token in ("управлениеторговлей", "trade")
-        ):
-            if is_basic or "tradebase" in compact:
-                return "TradeBase"
-            return "Trade"
-
-        # Розница.
-        if any(
-            token in compact
-            for token in ("розница", "retail")
-        ):
-            if is_basic or "retailbase" in compact:
-                return "RetailBase"
-            return "Retail"
-
-        # УНФ.
-        if any(
-            token in compact
-            for token in (
-                "управлениенашейфирмой",
-                "управлениенебольшойфирмой",
-                "унф",
-                "smallbusiness",
-            )
-        ):
-            if is_basic or "smallbusinessbase" in compact:
-                return "SmallBusinessBase"
-            return "SmallBusiness"
-
-        # Бюджет.
-        if any(
-            token in compact
-            for token in ("бюджет", "budget")
-        ):
-            if is_basic or "budgetbase" in compact:
-                return "BudgetBase"
-            return "Budget"
-
-        # Комплексная автоматизация 2.
-        if any(
-            token in compact
-            for token in (
-                "комплекснаяавтоматизация",
-                "enterprise20",
-            )
-        ):
-            return "Enterprise20"
-
-        # ERP / холдинг.
-        if any(
-            token in compact
-            for token in (
-                "erpуправлениехолдингом",
-                "управлениехолдингомerp",
-                "erpholding",
-            )
-        ):
-            if "33" in compact:
-                return "ERPHolding33"
-            if "32" in compact:
-                return "ERPHolding32"
-            if "31" in compact:
-                return "ERPHolding31"
-            return "ERPHolding"
-
-        if any(
-            token in compact
-            for token in (
-                "управлениехолдингом",
-                "holdingmanagement",
-            )
-        ):
-            return "HoldingManagement"
-
-        if "erp" in compact:
-            return "EnterpriseERP20"
-
-        if any(
-            token in compact
-            for token in (
-                "управлениенормативносправочнойинформацией",
-                "mdmcorp",
-            )
-        ):
-            return "MDMCorp"
-
-        return ""
-
+        # Exact internal names and generations from 1cv8.mft. Service IDs
+        # must also have a matching configurationUpdateResponse.
+        name = str(config_name or "").strip()
+        match = re.match(r"^(\d+\.\d+)\.", str(config_version or ""))
+        if not match:
+            return ""
+        products = {
+            ("БухгалтерияПредприятия", "3.0"): "Accounting",
+            ("БухгалтерияПредприятияКОРП", "3.0"): "AccountingCorp",
+            ("БухгалтерияПредприятияБазовая", "3.0"): "AccountingBase",
+            ("ЗарплатаИУправлениеПерсоналом", "3.1"): "HRM",
+            ("УправлениеТорговлей", "11.5"): "Trade",
+        }
+        return products.get((name, match[1]), "")
 
     def refresh_bases_tree_keep_selected(self, base):
         """Сохраняет конфиг и перерисовывает список баз после проверки настроек."""
@@ -6616,6 +5452,9 @@ class MainWindow(Gtk.Window):
         kind = str(base.get("kind") or base.get("type") or "").strip().lower()
         group = str(base.get("group") or "").strip()
 
+        local_id = base.get("_local_id")
+        if local_id:
+            return next((row for row in self.bases if row.get("_local_id") == local_id), None)
         # 2. Лучшее совпадение: тип + подключение.
         if connect:
             for item in self.bases:
@@ -6673,7 +5512,7 @@ class MainWindow(Gtk.Window):
                 update_program_name = self.guess_update_program_name_from_metadata(
                     config_name,
                     config_synonym,
-                    real_base.get("name") or base.get("name"),
+                    real_base.get("name") or base.get("name"), config_version,
                 )
             except Exception:
                 update_program_name = ""
@@ -7318,7 +6157,7 @@ class MainWindow(Gtk.Window):
         root = (
             self.settings.get("backup_dir")
             or self.settings.get("backups_dir")
-            or "/mnt/DataStore/Updater1C/1c-backups"
+            or str(Path.home() / "Updater1C" / "1c-backups")
         )
 
         name = safe_name(base.get("name") or "base")
@@ -7335,7 +6174,7 @@ class MainWindow(Gtk.Window):
         reports_dir = Path(
             self.settings.get("reports_dir")
             or self.settings.get("report_dir")
-            or "/mnt/DataStore/Updater1C/1c-update-reports"
+            or str(Path.home() / "Updater1C" / "1c-update-reports")
         ).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -7374,7 +6213,7 @@ class MainWindow(Gtk.Window):
         reports_dir = Path(
             self.settings.get("reports_dir")
             or self.settings.get("report_dir")
-            or "/mnt/DataStore/Updater1C/1c-update-reports"
+            or str(Path.home() / "Updater1C" / "1c-update-reports")
         ).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -7429,7 +6268,7 @@ class MainWindow(Gtk.Window):
 
         for folder in [
             self.settings.get("backup_dir") or "",
-            "/mnt/DataStore/Updater1C/1c-backups",
+            str(Path.home() / "Updater1C" / "1c-backups"),
             str(Path.home() / "Загрузки"),
             str(Path.home() / "Downloads"),
             str(Path.home()),
@@ -7465,7 +6304,7 @@ class MainWindow(Gtk.Window):
         reports_dir = Path(
             self.settings.get("reports_dir")
             or self.settings.get("report_dir")
-            or "/mnt/DataStore/Updater1C/1c-update-reports"
+            or str(Path.home() / "Updater1C" / "1c-update-reports")
         ).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -7740,11 +6579,6 @@ class MainWindow(Gtk.Window):
         vals = vals or self.selected_base_values() or {}
         base = dict(self.selected_base_config(vals) or {})
 
-        if prefer_thin:
-            base["client_mode"] = "thin"
-        elif not base.get("client_mode"):
-            base["client_mode"] = "thick"
-
         mode = "DESIGNER" if designer else "ENTERPRISE"
 
         return select_platform_exe_for_base(
@@ -7809,68 +6643,15 @@ class MainWindow(Gtk.Window):
 
 
     def selected_base_index(self):
-        vals = self.selected_base_values()
-
-        if not vals or vals.get("is_group"):
+        tree_iter = self.selected_base_iter()
+        if tree_iter is None:
             return -1
-
-        name = str(vals.get("name") or "")
-        connect = str(vals.get("connect") or "")
-
-        for i, item in enumerate(self.bases or []):
-            if not isinstance(item, dict):
-                continue
-
-            if str(item.get("name") or "") == name and str(item.get("connect") or "") == connect:
-                return i
-
-        try:
-            idx = int(vals.get("index", -1))
-            if 0 <= idx < len(self.bases):
-                return idx
-        except Exception:
-            pass
-
-        try:
-            tree_iter = self.selected_base_iter()
-            if tree_iter is not None:
-                idx = int(self.base_store[tree_iter][8])
-                if 0 <= idx < len(self.bases):
-                    return idx
-        except Exception:
-            pass
-
-        return -1
+        idx = int(self.base_store[tree_iter][8])
+        return idx if 0 <= idx < len(self.bases) else -1
 
     def selected_base_config(self, vals=None):
-        vals = vals or self.selected_base_values()
-
-        if not vals or vals.get("is_group"):
-            return {}
-
-        name = str(vals.get("name") or "")
-        connect = str(vals.get("connect") or "")
-
-        for item in self.bases or []:
-            if not isinstance(item, dict):
-                continue
-
-            if str(item.get("name") or "") == name and str(item.get("connect") or "") == connect:
-                return item
-
         idx = self.selected_base_index()
-
-        if idx >= 0 and idx < len(self.bases):
-            item = self.bases[idx]
-            if isinstance(item, dict):
-                return item
-
-        return {
-            "name": name,
-            "kind": vals.get("kind") or "",
-            "connect": connect,
-            "platform_version": vals.get("platform") or "",
-        }
+        return self.bases[idx] if idx >= 0 else {}
 
     def keyring_service_name(self):
         return "updater1c-linux"
@@ -7984,13 +6765,19 @@ class MainWindow(Gtk.Window):
 
     def set_base_password(self, base, password):
         base = base or {}
+        password = str(password or "")
+
+        # UPDATER1C_FIX_1_2_23_PASSWORD_CLEAR_FALLBACK
+        if password == "":
+            return self.clear_base_password(base)
 
         secret_id = str(base.get("password_secret_id") or "") or self.base_secret_id(base)
 
-        self.keyring_set_password(secret_id, password)
+        if not self.keyring_set_password(secret_id, password):
+            return False
 
         base["password_secret_id"] = secret_id
-        base["password_saved"] = bool(password)
+        base["password_saved"] = True
 
         for key in ("password", "pwd", "pass"):
             base.pop(key, None)
@@ -8090,7 +6877,7 @@ class MainWindow(Gtk.Window):
         finally:
             self._loading_base_credentials = False
 
-    def on_base_credentials_changed(self, *_):
+    def on_base_credentials_changed(self, widget=None, *_):
         if getattr(self, "_loading_base_credentials", False):
             return
 
@@ -8099,6 +6886,8 @@ class MainWindow(Gtk.Window):
         if not vals or vals.get("is_group"):
             return
 
+        if widget is self.base_password:
+            self._password_edited = True
         self.save_current_credentials_to_selected_base(silent=True)
 
     def save_current_credentials_to_selected_base(self, silent=False):
@@ -8200,7 +6989,7 @@ class MainWindow(Gtk.Window):
             self._append_log("Для свойств выбери конкретную базу, а не группу.")
             return
 
-        self.save_current_credentials_to_selected_base(silent=True)
+        self.flush_pending_tree_order()
 
         idx = self.selected_base_index()
 
@@ -8208,7 +6997,7 @@ class MainWindow(Gtk.Window):
             self._append_log("Не удалось открыть свойства: база не найдена.")
             return
 
-        base = self.bases[idx]
+        base = dict(self.bases[idx])
 
         if not isinstance(base, dict):
             self._append_log("Не удалось открыть свойства: некорректная запись базы.")
@@ -8239,6 +7028,7 @@ class MainWindow(Gtk.Window):
         except Exception:
             pass
 
+        dlg._u1c_password_changed = False
         self.normalize_base_dialog_response_buttons(dlg)
 
         self.install_clipboard_paste_workaround(dlg)
@@ -8273,18 +7063,8 @@ class MainWindow(Gtk.Window):
             base["login"] = base["user"]
             base["username"] = base["user"]
 
-            # UPDATER1C_FIX_1_2_22_PASSWORD_APPLY
-            if getattr(dlg, "_u1c_password_changed", False):
-                new_password = str(dlg.password.get_text() or "")
-                if new_password:
-                    self.set_base_password(base, new_password)
-                else:
-                    self.clear_base_password(base)
-
-            try:
-                base["platform_version"] = combo_text(dlg.platform) or base.get("platform_version") or "8.3"
-            except Exception:
-                base["platform_version"] = base.get("platform_version") or "8.3"
+            base["platform_version"] = dlg.platform.get_text().strip()
+            base["client_mode"] = client_mode_from_caption(combo_get_text(dlg.client_mode))
 
             try:
                 base["launch_parameters"] = str(dlg.launch_params.get_text() or "").strip()
@@ -8307,7 +7087,10 @@ class MainWindow(Gtk.Window):
                 pass
 
             try:
-                base["update_program_name"] = str(dlg.update_code.get_text() or "").strip()
+                code = dlg.update_code.get_text().strip()
+                if code != base.get("update_program_name", ""):
+                    base["update_program_manual"] = bool(re.fullmatch(r"[A-Za-z0-9_]+", code))
+                base["update_program_name"] = code
             except Exception:
                 pass
 
@@ -8319,10 +7102,16 @@ class MainWindow(Gtk.Window):
                 except Exception:
                     pass
 
-            try:
-                self.set_base_password(base, dlg.password.get_text())
-            except Exception as e:
-                self._append_log(f"Не удалось сохранить пароль в keyring: {type(e).__name__}: {e}")
+            self.commit_base_changes(self.bases[:idx] + [base] + self.bases[idx+1:])
+            # UPDATER1C_FIX_1_2_22_PASSWORD_APPLY
+            if getattr(dlg, "_u1c_password_changed", False):
+                new_password = str(dlg.password.get_text() or "")
+                if new_password:
+                    saved = self.set_base_password(base, new_password)
+                else:
+                    saved = self.clear_base_password(base)
+                if not saved:
+                    self.show_add_base_error("Свойства записаны, пароль не изменён в хранилище", "Проверьте Secret Service.")
 
             new_name = str(base.get("name") or old_name)
             new_connect = str(base.get("connect") or old_connect)
@@ -8347,6 +7136,7 @@ class MainWindow(Gtk.Window):
             except Exception:
                 pass
 
+            self.show_add_base_error("Свойства не сохранены", str(e))
             self._append_log(f"Не удалось сохранить свойства базы: {type(e).__name__}: {e}")
             return
 
@@ -9615,7 +8405,7 @@ class MainWindow(Gtk.Window):
 
         try:
             name = str(dlg.name.get_text() or "").strip() or "NewBase"
-            root = (self.settings.get("default_new_base_dir") or "/mnt/DataStore/bases") if hasattr(self, "settings") else "/mnt/DataStore/bases"
+            root = (self.settings.get("default_new_base_dir") or str(Path.home() / "1c-bases")) if hasattr(self, "settings") else str(Path.home() / "1c-bases")
             dlg.connect.set_text(str(Path(root).expanduser() / safe_name(name)))
         except Exception:
             pass
@@ -9703,7 +8493,7 @@ class MainWindow(Gtk.Window):
             pass
 
         for folder in [
-            "/mnt/DataStore/Updater1C/1c-updates",
+            str(Path.home() / "Updater1C" / "1c-updates"),
             str(Path.home() / "Загрузки"),
             str(Path.home() / "Downloads"),
             str(Path.home()),
@@ -9932,7 +8722,7 @@ class MainWindow(Gtk.Window):
         user = str(dlg.user.get_text() or "").strip()
 
         client_caption = self.dialog_combo_text(dlg.client_mode) if hasattr(dlg, "client_mode") else "Тонкий клиент"
-        client_mode = "thick" if client_caption == "Толстый клиент" else "thin"
+        client_mode = client_mode_from_caption(client_caption)
 
         base = {
             "name": name,
@@ -9944,7 +8734,7 @@ class MainWindow(Gtk.Window):
             "user": user,
             "login": user,
             "username": user,
-            "platform_version": str(dlg.platform.get_text() or "8.3").strip() or "8.3",
+            "platform_version": dlg.platform.get_text().strip(),
             "client_mode": client_mode,
             "launch_parameters": str(dlg.launch_params.get_text() or "").strip(),
             "config_name": str(dlg.config_name.get_text() or "").strip(),
@@ -9988,9 +8778,7 @@ class MainWindow(Gtk.Window):
             "platform_version": "",
         }
 
-        self.bases.append(group_item)
-        self.config["bases"] = self.bases
-        self.save_config_safe()
+        self.commit_base_changes([*self.bases, group_item])
         self.refresh_bases_tree_after_add(group_item)
         self._append_log(f"Группа добавлена: {name}")
 
@@ -10030,6 +8818,7 @@ class MainWindow(Gtk.Window):
             pass
 
     def on_add_base(self, *_):
+        self.flush_pending_tree_order()
         dlg = BaseDialog(
             self,
             "Добавление базы — Обновлятор 1C Linux",
@@ -10086,7 +8875,7 @@ class MainWindow(Gtk.Window):
                 if not base.get("connect"):
                     raise RuntimeError("Не заполнен путь/server/base/URL.")
 
-            self.bases.append(base)
+            self.commit_base_changes([*self.bases, base])
 
             try:
                 password = str(dlg.password.get_text() or "")
@@ -10411,125 +9200,19 @@ class MainWindow(Gtk.Window):
         return "file", connect
 
     def parse_ibases_v8i_file(self, path):
-        """Парсит ibases.v8i в список словарей баз."""
-        text = self.read_ibases_v8i_text(path)
-
-        sections = []
-        current = None
-
-        for raw in text.splitlines():
-            line = raw.strip()
-
-            if not line or line.startswith(";") or line.startswith("#"):
-                continue
-
-            if line.startswith("[") and line.endswith("]"):
-                name = line[1:-1].strip()
-
-                current = {
-                    "name": name,
-                    "_source_v8i": str(path),
-                }
-                sections.append(current)
-                continue
-
-            if current is None:
-                continue
-
-            if "=" not in line:
-                continue
-
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-
-            current[key] = self.v8i_unquote(value)
-
-        imported = []
-
-        for sec in sections:
-            item = self.normalize_imported_base_from_v8i(sec)
-
-            if item:
-                imported.append(item)
-
-        return imported
+        from u1c_ibases_bidirectional import _pairs, _read_document
+        return [item for item, _ in _pairs(_read_document(path), path)]
 
     def normalize_imported_base_from_v8i(self, sec):
-        name = str(sec.get("name") or "").strip()
+        from u1c_ibases_bidirectional import _section_item
+        lines = [f"[{sec['name']}]"] + [f"{k}={v}" for k, v in sec.items()
+                                         if k not in ("name", "_source_v8i")]
+        return _section_item({"name": sec["name"], "lines": lines}, sec.get("_source_v8i", ""))
 
-        if not name:
-            return None
-
-        connect_raw = str(sec.get("Connect") or sec.get("connect") or "").strip()
-
-        # Секции-группы в ibases.v8i могут быть без Connect — их не добавляем как базу.
-        if not connect_raw:
-            return None
-
-        kind, connect = self.v8i_parse_connect(connect_raw)
-
-        folder = (
-            sec.get("Folder")
-            or sec.get("folder")
-            or sec.get("Каталог")
-            or ""
-        )
-
-        group = str(folder or "").replace("\\", "/").strip().strip("/")
-
-        if not group:
-            group = "Без группы"
-
-        # Для file-базы 1С иногда хранит путь с File="..."
-        if kind == "file":
-            connect = str(Path(connect).expanduser()) if connect else ""
-
-            # UPDATER1C_EMPTY_BASE_LIST_SYNC_FILTER_20260710
-            # В списке 1С могут оставаться записи от удалённых каталогов.
-            # Такие базы в Обновлятор не импортируем.
-            if not u1c_file_base_path_exists(connect):
-                return None
-
-        item = {
-            "name": name,
-            "group": group,
-            "kind": kind,
-            "type": kind,
-            "connect": connect,
-            "platform_version": "8.3",
-            "source": "ibases.v8i",
-            "_source_v8i": str(sec.get("_source_v8i") or ""),
-        }
-
-        # Если логин есть в строке подключения, переносим.
-        user = self.v8i_get_quoted(connect_raw, "Usr")
-        if user:
-            item["user"] = user
-            item["login"] = user
-            item["username"] = user
-
-        if kind == "server":
-            try:
-                srv, db = self.parse_server_connect(connect)
-                item["server_name"] = srv
-                item["db_name"] = db
-            except Exception:
-                pass
-
-        return item
 
     def base_sync_key(self, base):
-        kind = str(base.get("kind") or base.get("type") or "").strip().lower()
-        connect = str(base.get("connect") or "").strip()
-
-        if kind and connect:
-            return (kind, connect.lower())
-
-        name = str(base.get("name") or "").strip().lower()
-        group = str(base.get("group") or "").strip().lower()
-
-        return ("name", group, name)
+        from u1c_ibases_bidirectional import _sync_key
+        return _sync_key(base)
 
     def merge_imported_1c_bases(self, imported):
         existing_by_key = {}
@@ -10561,7 +9244,7 @@ class MainWindow(Gtk.Window):
                         existing[field] = value
 
                 if not existing.get("platform_version"):
-                    existing["platform_version"] = item.get("platform_version") or "8.3"
+                    existing["platform_version"] = item.get("platform_version", "")
 
                 if item.get("user") and not (existing.get("user") or existing.get("login") or existing.get("username")):
                     existing["user"] = item.get("user")
@@ -10657,82 +9340,15 @@ class MainWindow(Gtk.Window):
 
         base = self.selected_base_config(vals)
 
-        name = vals.get("name") or base.get("name") or ""
-        kind = str(vals.get("kind") or base.get("kind") or "").lower()
-
-        # Для запуска берем путь/URL из строки дерева, потому после DnD индекс базы мог съехать.
-        connect = str(vals.get("connect") or base.get("connect") or "").strip()
-
-        if not connect:
-            raise RuntimeError(f"У базы '{name}' не заполнен путь / сервер / URL.")
-
-        lower_connect = connect.lower()
-        is_web = kind == "web" or lower_connect.startswith("http://") or lower_connect.startswith("https://")
-
-        if is_web:
-            exe = self.resolve_web_1c_executable(vals, base)
-        else:
-            exe = self.resolve_1c_executable(
-                vals,
-                designer=(mode.upper() == "DESIGNER"),
-                prefer_thin=(mode.upper() == "ENTERPRISE"),
-            )
-
-        if not exe:
-            raise RuntimeError("Не найден исполняемый файл 1С. Для web-базы нужен прямой 1cv8c.")
-
-        exe_name = Path(exe).name.lower()
-
-        if is_web and exe_name != "1cv8c":
-            raise RuntimeError(f"Для web-базы нужен 1cv8c, а выбран: {exe}")
-
-        args = [exe, mode.upper()]
-
-        user, password = self.get_launch_credentials_for_selected_base(base)
-
-        if is_web:
-            # Для 1С web-базы используем классический формат ключей:
-            # 1cv8c ENTERPRISE /WShttps://... /Nuser /Ppassword
-            args.append("/WS" + connect)
-
-            if user:
-                args.append("/N" + user)
-
-            if password:
-                args.append("/P" + password)
-
-        elif kind == "server" or ("\\" in connect and not connect.startswith("/")):
-            args.append("/S" + connect)
-
-            if user:
-                args.append("/N" + user)
-
-            if password:
-                args.append("/P" + password)
-
-        else:
-            args.append("/F" + connect)
-
-            if user:
-                args.append("/N" + user)
-
-            if password:
-                args.append("/P" + password)
-
-        launch_params = str(
-            base.get("launch_parameters")
-            or base.get("launch_params")
-            or ""
-        ).strip()
-
-        if launch_params:
-            try:
-                args.extend(shlex.split(launch_params))
-            except Exception:
-                args.append(launch_params)
-
-        return args
-
+        record = dict(base)
+        for key in ("name", "kind", "connect"):
+            if vals.get(key):
+                record[key] = vals[key]
+        if "platform_version" not in record and vals.get("platform"):
+            record["platform_version"] = vals["platform"]
+        if hasattr(self, "get_base_user_text"):
+            record["user"] = self.get_base_user_text() or record.get("user", "")
+        return build_1c_args(record, self.settings, mode)
 
 
     def launch_selected_base(self, mode="ENTERPRISE"):
@@ -10784,49 +9400,8 @@ class MainWindow(Gtk.Window):
                 else:
                     args.insert(1, "DESIGNER")
 
-        safe_args = mask_sensitive_command_args(args)
-        user_filled = False
-        password_filled = False
-
-        for arg in args:
-            s = str(arg)
-
-            if s.startswith("/N") and len(s) > 2:
-                user_filled = True
-
-            if s.casefold() == "/p" or (s.casefold().startswith("/p") and len(s) > 2):
-                password_filled = True
-
-            if re.search(r"(?i)(?:pwd|password|pass|secret|token|cookie)\s*[=:]", s):
-                password_filled = True
-
-        try:
-            env = self.onec_launch_env()
-        except Exception:
-            env = os.environ.copy()
-
-        command_text = " ".join(str(x) for x in safe_args)
-
-        self._append_log("")
-        self._append_log(f"=== Запуск 1С: {name} ===")
-        self._append_log("Команда: " + command_text)
-        self._append_log(f"Пользователь передан: {'да' if user_filled else 'нет'}; пароль передан: {'да' if password_filled else 'нет'}")
-
-        if env.get("LD_PRELOAD"):
-            self._append_log("LD_PRELOAD: " + env.get("LD_PRELOAD", ""))
-
-        try:
-            Path("/tmp/updater1c_last_launch_command.txt").write_text(
-                "SAFE_COMMAND=" + command_text + "\\n"
-                + "ARGS_REPR=<redacted>\\n"
-                + "USER_FILLED=" + str(user_filled) + "\\n"
-                + "PASSWORD_FILLED=" + str(password_filled) + "\\n"
-                + "LD_PRELOAD=" + str(env.get("LD_PRELOAD", "")) + "\\n",
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
-
+        env = self.onec_launch_env()
+        self._append_log(f"Запуск 1С {Path(args[0]).name} {launch_mode}. ARGS_REPR=<redacted>")
         process = subprocess.Popen(args, close_fds=True, env=env, start_new_session=True)
         with self._active_process_lock:
             self._active_process = process
@@ -10901,11 +9476,11 @@ class MainWindow(Gtk.Window):
         tab.pack_start(inner, True, True, 0)
 
         paths = [
-            ("Папка обновлений конфигураций:", self.settings.get("updates_dir", "/mnt/DataStore/Updater1C/1c-updates")),
-            ("Папка новых файловых баз:", self.settings.get("default_new_base_dir", "/mnt/DataStore/bases")),
-            ("Папка скачивания платформ:", self.settings.get("platform_download_dir", "/mnt/DataStore/Updater1C/1c-platforms")),
-            ("Папка резервных копий:", self.settings.get("backup_dir", "/mnt/DataStore/Updater1C/1c-backups")),
-            ("Папка логов:", self.settings.get("reports_dir", "/mnt/DataStore/Updater1C/1c-update-reports")),
+            ("Папка обновлений конфигураций:", self.settings.get("updates_dir", str(Path.home() / "Updater1C" / "1c-updates"))),
+            ("Папка новых файловых баз:", self.settings.get("default_new_base_dir", str(Path.home() / "1c-bases"))),
+            ("Папка скачивания платформ:", self.settings.get("platform_download_dir", str(Path.home() / "Updater1C" / "1c-platforms"))),
+            ("Папка резервных копий:", self.settings.get("backup_dir", str(Path.home() / "Updater1C" / "1c-backups"))),
+            ("Папка логов:", self.settings.get("reports_dir", str(Path.home() / "Updater1C" / "1c-update-reports"))),
         ]
         inner.append_page(self._form_tab(paths), Ui.label("Основные пути"))
 
@@ -11518,92 +10093,19 @@ class MainWindow(Gtk.Window):
                 or ""
             )
 
-            platform_version = (
-                base.get("platform_version")
-                or "8.3"
-            )
-
             if not program:
-                hay = " ".join(
-                    [
-                        str(base.get("config_name") or ""),
-                        str(base.get("config_synonym") or ""),
-                        str(base.get("name") or ""),
-                    ]
-                ).lower()
-
-                compact = (
-                    hay.replace(" ", "")
-                    .replace("_", "")
-                    .replace("-", "")
-                )
-
-                if (
-                    ("бухгалтер" in hay and "базов" in hay)
-                    or "accountingbase" in compact
-                ):
-                    program = "AccountingBase"
-
-                elif (
-                    "бухгалтер" in hay
-                    or "accounting" in hay
-                ):
-                    program = "Accounting"
-
-                elif (
-                    "управление торговлей" in hay
-                    or "управлениеторговлей" in compact
-                    or "торговл" in hay
-                    or "trade" in hay
-                ):
-                    program = "Trade"
-
-                elif (
-                    "документооборот" in hay
-                    or "document" in hay
-                    or "docmng" in hay
-                ):
-                    program = "DocumentManagement"
-
-                elif (
-                    "зарплата" in hay
-                    or "зуп" in hay
-                    or "hrm" in hay
-                    or "salary" in hay
-                ):
-                    program = "HRM"
-
-                elif (
-                    "управление нашей фирмой" in hay
-                    or "унф" in hay
-                    or "smallbusiness" in hay
-                ):
-                    program = "SmallBusiness"
-
-                elif "erp" in hay:
-                    program = "ERP"
-
-                if program:
-                    base["update_program_name"] = program
-
-                    try:
-                        self.config["bases"] = self.bases
-                        save_json(
-                            self.config_path,
-                            self.config,
-                        )
-                    except Exception:
-                        pass
+                self._append_log(f"Не подтверждён продукт {name}. Укажите код вручную в свойствах.")
+                continue
 
             jobs.append(
                 {
                     "name": name,
                     "program": program or "",
                     "version": version,
-                    "platform_version": (
-                        platform_version
-                        or "8.3"
-                    ),
+                    "base": {key: base[key] for key in (
+                        "kind", "connect", "type", "platform_version", "platform", "platform_path",
+                        "platform_exe", "server_version", "min_platform_version",
+                        "max_platform_version", "required_platform_version") if key in base},
                 }
             )
 
@@ -11690,7 +10192,12 @@ class MainWindow(Gtk.Window):
                     name = job["name"]
                     program = job["program"]
                     version = job["version"]
-                    platform_version = job["platform_version"]
+                    executable = select_platform_exe_for_base(job["base"], settings_snapshot, "DESIGNER")
+                    if not executable:
+                        had_errors = True
+                        emit_log(f"{name} — для обновления не найдена совместимая полная платформа")
+                        continue
+                    platform_version = Path(executable).parent.name
 
                     last_base = name
                     last_release = "-"
@@ -11713,7 +10220,7 @@ class MainWindow(Gtk.Window):
                     )
                     emit_log(
                         "Версия платформы для update-api: "
-                        f"{platform_version or '8.3'}"
+                        f"{platform_version}"
                     )
 
                     if not program or not version:
@@ -11790,7 +10297,7 @@ class MainWindow(Gtk.Window):
 
                         emit_log(
                             "Последовательность обновлений: "
-                            f"{upgrade_sequence}"
+                            f"шагов {len(upgrade_sequence)}"
                         )
 
                         program_root = update_program_dir(
@@ -11803,6 +10310,8 @@ class MainWindow(Gtk.Window):
                             / "_metadata"
                         )
 
+                        if metadata_dir.is_symlink():
+                            raise ValueError("Ссылка вместо каталога метаданных")
                         metadata_dir.mkdir(
                             parents=True,
                             exist_ok=True,
@@ -11814,7 +10323,7 @@ class MainWindow(Gtk.Window):
                         ).write_text(
                             json.dumps(
                                 {
-                                    "info": info,
+                                    "info": _public_metadata(info),
                                 },
                                 ensure_ascii=False,
                                 indent=2,
@@ -11830,6 +10339,7 @@ class MainWindow(Gtk.Window):
                             continue
 
                         if not program_uin:
+                            had_errors = True
                             emit_log(
                                 "ПРОПУСК: update-api не вернул "
                                 "programVersionUin/"
@@ -11838,7 +10348,7 @@ class MainWindow(Gtk.Window):
 
                             emit_log(
                                 json.dumps(
-                                    info,
+                                    _public_metadata(info),
                                     ensure_ascii=False,
                                     indent=2,
                                 )[:3000]
@@ -11856,8 +10366,8 @@ class MainWindow(Gtk.Window):
                         ).write_text(
                             json.dumps(
                                 {
-                                    "info": info,
-                                    "files": files,
+                                    "info": _public_metadata(info),
+                                    "files": _public_metadata(files),
                                 },
                                 ensure_ascii=False,
                                 indent=2,
@@ -11866,12 +10376,14 @@ class MainWindow(Gtk.Window):
                         )
 
                         if not files:
+                            had_errors = True
                             emit_log(
                                 "ПРОПУСК: update-api не вернул "
                                 "configurationUpdateDataList."
                             )
                             continue
 
+                        incomplete = False
                         for n, item in enumerate(files, 1):
                             release = (
                                 update_item_release_version(
@@ -11896,6 +10408,7 @@ class MainWindow(Gtk.Window):
                             )
 
                             if not url:
+                                incomplete = had_errors = True
                                 emit_log(
                                     f"ПРОПУСК: для файла {n} "
                                     "нет URL скачивания."
@@ -11903,7 +10416,7 @@ class MainWindow(Gtk.Window):
 
                                 emit_log(
                                     json.dumps(
-                                        item,
+                                        _public_metadata(item),
                                         ensure_ascii=False,
                                         indent=2,
                                     )[:2000]
@@ -11936,71 +10449,10 @@ class MainWindow(Gtk.Window):
                                 f"Папка релиза: {release_dir}"
                             )
 
-                            old_url = url
-
-                            url = u1c_fix_1c_public_download_url(
-                                url
-                            )
-
-                            if url != old_url:
-                                emit_log(
-                                    f"URL нормализован: {url}"
-                                )
-
-                            emit_log(
-                                f"URL: {url}"
-                            )
-
-                            old_url = url
-
-                            url = u1c_normalize_first_download_url(
-                                url
-                            )
-
-                            if url != old_url:
-                                emit_log(
-                                    f"URL нормализован: {url}"
-                                )
-
-                            if (
-                                dest.exists()
-                                and dest.stat().st_size > 0
-                            ):
-                                try:
-                                    validate_downloaded_update_file(
-                                        dest
-                                    )
-
-                                    if (
-                                        dest.stat().st_size
-                                        > 1024 * 1024
-                                    ):
-                                        emit_log(
-                                            f"Файл уже есть: {dest}"
-                                        )
-                                    else:
-                                        emit_log(
-                                            "Файл обновления слишком "
-                                            "маленький, удаляю: "
-                                            f"{dest}"
-                                        )
-                                        dest.unlink()
-
-                                except Exception as exc:
-                                    emit_log(
-                                        "Найден битый файл обновления, "
-                                        f"удаляю: {dest}"
-                                    )
-
-                                    emit_log(
-                                        str(exc)
-                                    )
-
-                                    try:
-                                        dest.unlink()
-                                    except Exception:
-                                        pass
-
+                            if dest.exists():
+                                if dest.is_symlink():
+                                    raise ValueError("Ссылка в каталоге обновлений")
+                                validate_downloaded_update_file(dest)
                             if not dest.exists():
                                 def progress_callback(
                                     percent,
@@ -12045,6 +10497,8 @@ class MainWindow(Gtk.Window):
                                     progress_func=progress_callback,
                                 )
 
+                        if incomplete:
+                            continue
                         emit_log(
                             "Скачивание обновлений: "
                             f"база {name} завершено"
@@ -12368,7 +10822,7 @@ class MainWindow(Gtk.Window):
             or ""
         ).strip()
 
-        if bool(base.get("update_program_manual")) and current:
+        if base.get("update_program_manual") and re.fullmatch(r"[A-Za-z0-9_]+", current):
             return current
 
         detected = self.guess_update_program_name_from_metadata(
@@ -12386,7 +10840,7 @@ class MainWindow(Gtk.Window):
             or "",
         )
 
-        program = detected or current
+        program = detected
 
         if program:
             for field in (
@@ -12489,7 +10943,7 @@ class MainWindow(Gtk.Window):
     def make_file_1cd_backup_for_update(self, log, base: dict, release: str) -> Path:
         import tarfile
         one_cd = self.file_base_1cd_path(base)
-        backup_root = Path(self.settings.get("backup_dir") or self.settings.get("backups_dir") or "/mnt/DataStore/Updater1C/1c-backups").expanduser()
+        backup_root = Path(self.settings.get("backup_dir") or self.settings.get("backups_dir") or str(Path.home() / "Updater1C" / "1c-backups")).expanduser()
         out_dir = backup_root / safe_name(base.get("name") or "base")
         out_dir.mkdir(parents=True, exist_ok=True)
         dest = out_dir / f"{safe_name(base.get('name') or 'base')}_before_{safe_name(release)}_{now_stamp()}_1Cv8.1CD.tar.gz"
@@ -12502,11 +10956,11 @@ class MainWindow(Gtk.Window):
         return dest
 
     def make_dt_backup_for_update(self, log, base: dict, release: str, vals: dict) -> Path:
-        backup_root = Path(self.settings.get("backup_dir") or self.settings.get("backups_dir") or "/mnt/DataStore/Updater1C/1c-backups").expanduser()
+        backup_root = Path(self.settings.get("backup_dir") or self.settings.get("backups_dir") or str(Path.home() / "Updater1C" / "1c-backups")).expanduser()
         out_dir = backup_root / safe_name(base.get("name") or "base")
         out_dir.mkdir(parents=True, exist_ok=True)
         dest = out_dir / f"{safe_name(base.get('name') or 'base')}_before_{safe_name(release)}_{now_stamp()}.dt"
-        reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or "/mnt/DataStore/Updater1C/1c-update-reports").expanduser()
+        reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or str(Path.home() / "Updater1C" / "1c-update-reports")).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
         log_file = reports_dir / f"{safe_name(base.get('name') or 'base')}_DumpIB_before_{safe_name(release)}_{now_stamp()}.log"
         log("=== Архивирование базы в .dt ===")
@@ -12576,7 +11030,7 @@ class MainWindow(Gtk.Window):
             self.restore_file_1cd_backup_for_update(log, base, backup_file)
             return
         if backup_file.suffix.lower() == ".dt":
-            reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or "/mnt/DataStore/Updater1C/1c-update-reports").expanduser()
+            reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or str(Path.home() / "Updater1C" / "1c-update-reports")).expanduser()
             reports_dir.mkdir(parents=True, exist_ok=True)
             log_file = reports_dir / f"{safe_name(base.get('name') or 'base')}_RestoreIB_{now_stamp()}.log"
             log(f"Откат через /RestoreIB из {backup_file}")
@@ -12639,7 +11093,7 @@ class MainWindow(Gtk.Window):
         reports_dir = Path(
             self.settings.get("reports_dir")
             or self.settings.get("report_dir")
-            or "/mnt/DataStore/Updater1C/1c-update-reports"
+            or str(Path.home() / "Updater1C" / "1c-update-reports")
         ).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -12695,7 +11149,7 @@ class MainWindow(Gtk.Window):
         reports_dir = Path(
             self.settings.get("reports_dir")
             or self.settings.get("report_dir")
-            or "/mnt/DataStore/Updater1C/1c-update-reports"
+            or str(Path.home() / "Updater1C" / "1c-update-reports")
         ).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -12760,7 +11214,7 @@ class MainWindow(Gtk.Window):
 
 
     def run_update_handlers_for_base(self, log, base: dict, release_name: str, vals: dict):
-        reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or "/mnt/DataStore/Updater1C/1c-update-reports").expanduser()
+        reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or str(Path.home() / "Updater1C" / "1c-update-reports")).expanduser()
         reports_dir.mkdir(parents=True, exist_ok=True)
         log_file = reports_dir / f"{safe_name(base.get('name') or 'base')}_03_Handlers_{safe_name(release_name)}_{now_stamp()}.log"
         extra = [
@@ -12874,7 +11328,7 @@ class MainWindow(Gtk.Window):
                     backup_file = self.make_pre_update_backup(log, base, steps[0][0], vals)
                     last_release = current_version
 
-                    reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or "/mnt/DataStore/Updater1C/1c-update-reports").expanduser()
+                    reports_dir = Path(self.settings.get("reports_dir") or self.settings.get("report_dir") or str(Path.home() / "Updater1C" / "1c-update-reports")).expanduser()
                     reports_dir.mkdir(parents=True, exist_ok=True)
 
                     for rel, cfu, _folder in steps:
@@ -13057,7 +11511,7 @@ def main():
 
 # === Canonical 1C updates storage layout ===
 #
-# /mnt/DataStore/Updater1C/1c-updates/
+# <updates_dir>/
 # └── 1c/
 #     └── AccountingBase/
 #         └── 3_0_199_13/
@@ -13075,7 +11529,7 @@ def main():
 
 
 def update_storage_root_dir(settings: dict) -> Path:
-    return Path(settings.get("updates_dir") or "/mnt/DataStore/Updater1C/1c-updates")
+    return Path(settings.get("updates_dir") or str(Path.home() / "Updater1C" / "1c-updates"))
 
 
 def update_vendor_folder(vendor: str = "1c") -> str:
@@ -13091,7 +11545,10 @@ def update_vendor_folder(vendor: str = "1c") -> str:
 
 def update_program_dir(settings: dict, program: str, vendor: str = "1c") -> Path:
     root = update_storage_root_dir(settings)
-    return root / update_vendor_folder(vendor) / safe_name(program or "UnknownProgram")
+    folder = root / _safe_filename(update_vendor_folder(vendor)) / _safe_filename(program)
+    if folder.resolve() != folder.absolute():
+        raise ValueError("Ссылка в каталоге обновлений")
+    return folder
 
 
 def update_release_folder(version: str) -> str:
@@ -13110,7 +11567,10 @@ def version_to_update_folder(version: str) -> str:
 
 
 def update_release_dir(settings: dict, program: str, release: str, vendor: str = "1c") -> Path:
-    return update_program_dir(settings, program, vendor) / update_release_folder(release)
+    path = update_program_dir(settings, program, vendor) / _safe_filename(update_release_folder(release))
+    if path.is_symlink():
+        raise ValueError("Ссылка вместо каталога релиза")
+    return path
 
 
 def decode_1c_zip_member_name(info) -> str:
@@ -13211,9 +11671,13 @@ def prepare_1c_downloaded_update_file(downloaded: Path, dest: Path, release: str
         log_func(f"Скачанный файл оказался ZIP-архивом: {downloaded}")
 
     archive_dir = release_dir / "_archives"
+    if archive_dir.resolve() != archive_dir.absolute():
+        raise ValueError("Ссылка в пути архива")
     archive_dir.mkdir(parents=True, exist_ok=True)
 
-    archive_path = archive_dir / f"downloaded_{update_release_folder(release)}.zip"
+    archive_path = archive_dir / _safe_filename(f"downloaded_{update_release_folder(release)}.zip")
+    if archive_path.is_symlink():
+        raise ValueError("Ссылка вместо архива")
 
     if archive_path.exists():
         archive_path.unlink()
@@ -13370,9 +11834,6 @@ try:
                 pass
 
         for fallback in (
-            "/mnt/DataStore/bases",
-            "/mnt/Data/bases",
-            "/mnt/DataStore/projects/bases",
             str(_u1c_Path.home() / "1c-bases"),
         ):
             try:
@@ -13381,7 +11842,7 @@ try:
             except Exception:
                 pass
 
-        return "/mnt/DataStore/bases"
+        return str(Path.home() / "1c-bases")
 
     def _u1c_children(widget):
         result = []
@@ -14146,8 +12607,8 @@ try:
         button image,
         button:disabled *,
         button:disabled label,
-        button:insensitive *,
-        button:insensitive label,
+        button:disabled *,
+        button:disabled label,
         button:backdrop *,
         button:backdrop label {{
             color: #000000;
@@ -14168,7 +12629,7 @@ try:
         }}
 
         button:disabled,
-        button:insensitive,
+        button:disabled,
         button:backdrop {{
             background-image: none;
             background-color: #f1f1f1;
@@ -14187,7 +12648,7 @@ try:
         notebook tab,
         notebook tab:backdrop,
         notebook tab:disabled,
-        notebook tab:insensitive {{
+        notebook tab:disabled {{
             background-image: none;
             background-color: #efefef;
             color: #000000;
@@ -14198,7 +12659,7 @@ try:
         notebook tab label,
         notebook tab:checked label,
         notebook tab:disabled label,
-        notebook tab:insensitive label {{
+        notebook tab:disabled label {{
             color: #000000;
             opacity: 1;
         }}
@@ -14543,7 +13004,7 @@ try:
         candidates = [
             _u1c_report_Path.home() / "Документы" / "Updater1C" / "1c-update-reports",
             _u1c_report_Path.home() / "Documents" / "Updater1C" / "1c-update-reports",
-            _u1c_report_Path("/mnt/DataStore/Updater1C/1c-update-reports"),
+            _u1c_report_Path(str(Path.home() / "Updater1C" / "1c-update-reports")),
         ]
 
         for path in candidates:
@@ -14962,7 +13423,7 @@ try:
 
         # Fallback: открываем стандартную папку платформ, если штатная кнопка не найдена.
         candidates = [
-            _u1c_report_Path("/mnt/DataStore/Updater1C/1c-platforms"),
+            _u1c_report_Path(str(Path.home() / "Updater1C" / "1c-platforms")),
             _u1c_report_Path.home() / "Документы" / "Updater1C" / "1c-platforms",
             _u1c_report_Path.home() / "Documents" / "Updater1C" / "1c-platforms",
             _u1c_report_Path.home() / "Документы" / "1c-platforms",

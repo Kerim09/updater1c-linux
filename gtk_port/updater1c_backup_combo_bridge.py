@@ -335,7 +335,7 @@ def _settings_backup_root() -> Path:
     except Exception:
         pass
 
-    return Path("/mnt/DataStore/Updater1C/1c-backups")
+    return Path(str(Path.home() / "Updater1C" / "1c-backups"))
 
 
 def _find_base_backup_dir(base: dict) -> Path:

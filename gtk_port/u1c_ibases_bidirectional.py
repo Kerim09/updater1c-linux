@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import copy
+import tempfile
+import uuid
+import hashlib
 import os
 import re
 import shutil
@@ -13,6 +16,7 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 
@@ -162,122 +166,165 @@ def _kind_connect(base: dict) -> tuple[str, str]:
 def _sync_key(base: dict):
     if not isinstance(base, dict) or _is_group(base):
         return None
-
+    uid = base.get("_v8i_id") or base.get("ID")
+    if uid:
+        return "id", str(uid).casefold()
     kind, connect = _kind_connect(base)
-    kind = str(kind or "file").strip().lower()
-    connect = str(connect or "").strip()
-
     if kind == "file":
-        try:
-            connect = os.path.normpath(str(Path(connect).expanduser()))
-        except Exception:
-            connect = os.path.normpath(connect)
-    elif kind == "server":
-        connect = connect.replace("/", "\\").strip("\\")
-    elif kind == "web":
-        connect = connect.rstrip("/")
-
-    return kind, connect.casefold()
-
-
-def _detect_encoding(data: bytes) -> str:
-    if data.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "utf-16"
-
-    for encoding in ("utf-8", "cp1251"):
-        try:
-            data.decode(encoding)
-            return encoding
-        except Exception:
-            pass
-    return "utf-8"
+        connect = os.path.normpath(os.path.expanduser(connect))
+    return (kind, connect, base.get("user") or base.get("login") or "",
+            base.get("name", ""), base.get("client_mode", "auto"))
 
 
 def _read_document(path: Path) -> dict:
     path = Path(path)
-    if not path.exists():
-        return {
-            "encoding": "utf-8",
-            "newline": "\n",
-            "preamble": [],
-            "sections": [],
-        }
-
-    raw = path.read_bytes()
-    encoding = _detect_encoding(raw)
-    text = raw.decode(encoding, errors="replace")
-    newline = "\r\n" if "\r\n" in text else "\n"
-
-    preamble: list[str] = []
-    sections: list[dict] = []
+    if path.is_symlink():
+        raise ValueError("Ссылка вместо списка 1С")
+    raw = path.read_bytes() if path.exists() else None
+    if raw is not None and not raw:
+        raise ValueError("Пустой файл списка 1С. Проверьте незавершённую запись.")
+    body = raw or b""
+    bom, encoding = b"", "utf-8"
+    for marker, codec in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"),
+                          (b"\xfe\xff", "utf-16-be")):
+        if body.startswith(marker):
+            bom, encoding = marker, codec
+            break
+    text = body[len(bom):].decode(encoding)
+    if "\x00" in text or "\ufffd" in text:
+        raise ValueError("Нераспознанная кодировка списка 1С")
+    doc = {"encoding": encoding, "bom": bom if raw is not None else b"\xef\xbb\xbf",
+           "newline": "\r\n" if not text or "\r\n" in text else "\n",
+           "raw": raw, "preamble": [], "sections": []}
     current = None
-
-    for line in text.splitlines():
-        header = re.match(r"^\s*\[(.*)]\s*$", line)
-        if header:
-            current = {
-                "name": header.group(1).strip(),
-                "lines": [line],
-            }
-            sections.append(current)
-            continue
-
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        ending = line[len(content):]
+        key = content.strip()
+        if key.startswith("["):
+            if not key.endswith("]") or not key[1:-1].strip():
+                raise ValueError("Повреждён заголовок списка 1С")
+            current = {"name": key[1:-1].strip(), "lines": [], "endings": []}
+            doc["sections"].append(current)
+        elif key and not key.startswith((";", "#")) and ("=" not in key or current is None):
+            raise ValueError("Повреждена строка списка 1С")
         if current is None:
-            preamble.append(line)
+            doc["preamble"].append(line)
         else:
-            current["lines"].append(line)
+            current["lines"].append(content)
+            current["endings"].append(ending)
+    ids = set()
+    for section in doc["sections"]:
+        values = _section_values(section)
+        uid = values.get("id", "").casefold()
+        if uid and uid in ids:
+            raise ValueError("Повторяющийся ID в списке 1С")
+        ids.add(uid)
+        if not values.get("connect") and "folder" not in values:
+            raise ValueError("Не хватает параметров секции 1С")
+    return doc
 
-    return {
-        "encoding": encoding,
-        "newline": newline,
-        "preamble": preamble,
-        "sections": sections,
-    }
 
-
-def _section_values(section: dict) -> dict:
+def _section_values(section):
     result = {}
-    for line in section.get("lines") or []:
-        text = str(line).strip()
-        if not text or text.startswith(("[", ";", "#")) or "=" not in text:
+    for line in section["lines"]:
+        if line.lstrip().startswith(("[", ";", "#")) or "=" not in line:
             continue
-        key, value = text.split("=", 1)
-        result[key.strip().casefold()] = _v8i_quoted_value(value.strip())
+        key, value = line.split("=", 1)
+        key = key.strip().casefold()
+        if key in result and key in ("connect", "folder", "id", "version", "app"):
+            raise ValueError("Повтор ключевого поля 1С")
+        result[key] = value.strip() if key == "connect" else _v8i_quoted_value(value)
     return result
 
 
-def _section_key(section: dict):
-    values = _section_values(section)
-    connect_raw = str(values.get("connect") or "").strip()
-    if not connect_raw:
+def _section_item(section, path):
+    fields = _section_values(section)
+    raw = fields.get("connect")
+    if not raw:
         return None
+    kind, connect = _kind_connect({"connect": raw})
+    if not connect or (kind == "file" and not re.match("(?i)^file\\s*=", raw)):
+        raise ValueError("Неизвестный формат подключения 1С")
+    login = _extract_connect_value(raw, "Usr")
+    item = {"name": section["name"], "kind": kind, "type": kind, "connect": connect,
+            "user": login, "username": login, "login": login,
+            "group": fields.get("folder", "").replace("\\", "/").strip("/") or "Без группы",
+            "platform_version": fields.get("version", ""), "source": "ibases.v8i",
+            "client_mode": {"thinclient": "thin", "thickclient": "thick"}.get(
+                fields.get("app", "").casefold(), "auto"),
+            "_v8i_id": fields.get("id", ""), "_source_v8i": str(path),
+            "_v8i_external": fields.get("external", "0") != "0"}
+    _aliases(item)
+    return item
 
-    low = connect_raw.lower()
-    if low.startswith("file="):
-        base = {
-            "kind": "file",
-            "connect": _extract_connect_value(connect_raw, "File"),
-        }
-    elif "srvr=" in low and "ref=" in low:
-        server = _extract_connect_value(connect_raw, "Srvr")
-        database = _extract_connect_value(connect_raw, "Ref")
-        base = {
-            "kind": "server",
-            "connect": f"{server}\\{database}",
-        }
-    elif low.startswith(("ws=", "wsurl=", "web=")):
-        url = (
-            _extract_connect_value(connect_raw, "WS")
-            or _extract_connect_value(connect_raw, "WsUrl")
-            or _extract_connect_value(connect_raw, "Web")
-        )
-        base = {"kind": "web", "connect": url}
+
+def _aliases(item):
+    item["type"] = item["kind"]
+    item["login"] = item["username"] = item.get("user", "")
+    if item["kind"] == "server":
+        item["server_name"], _, item["db_name"] = item["connect"].partition("\\")
     else:
-        base = {"kind": "file", "connect": connect_raw}
+        item.pop("server_name", None)
+        item.pop("db_name", None)
 
-    return _sync_key(base)
+
+def _render_document(document):
+    nl = document["newline"]
+    chunks = list(document["preamble"])
+    for section in document["sections"]:
+        endings = section.get("endings", [])
+        for i, line in enumerate(section["lines"]):
+            if chunks and not chunks[-1].endswith(("\r", "\n")):
+                chunks.append(nl)
+            chunks.append(line + (endings[i] if i < len(endings) else nl))
+    return "".join(chunks)
+
+
+def _bytes(document):
+    return document["bom"] + _render_document(document).encode(document["encoding"])
+
+
+def _write_document(path: Path, document: dict) -> bool:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = document["raw"]
+    new = _bytes(document)
+    if old == new:
+        return False
+    if path.is_symlink():
+        raise ValueError("Отказ записи по ссылке")
+    original = path.stat() if old is not None else None
+    if original and (original.st_uid != os.geteuid() or not os.access(path, os.W_OK)
+                     or original.st_nlink != 1):
+        raise PermissionError("Список недоступен для записи или является общим")
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".v8i-", delete=False) as out:
+            tmp = Path(out.name)
+            out.write(new)
+            out.flush()
+            if original:
+                os.fchmod(out.fileno(), original.st_mode & 0o777)
+            os.fsync(out.fileno())
+        if _bytes(_read_document(tmp)) != new:
+            raise OSError("Не удалось проверить новый список")
+        if path.is_symlink() or (path.read_bytes() if path.exists() else None) != old:
+            raise RuntimeError("Список 1С изменён другим приложением")
+        os.replace(tmp, path)
+        tmp = None
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if path.read_bytes() != new:
+            raise OSError("Контрольное чтение списка 1С не совпало")
+        document["raw"] = new
+        return True
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _escape(value) -> str:
@@ -332,127 +379,6 @@ def _connect_string(base: dict) -> str:
     return result
 
 
-def _replace_value(lines: list[str], key: str, value: str | None) -> list[str]:
-    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=", re.I)
-    result = []
-    replaced = False
-
-    for line in lines:
-        if pattern.match(str(line)):
-            if value is not None and not replaced:
-                result.append(f"{key}={value}")
-                replaced = True
-            continue
-        result.append(line)
-
-    if value is not None and not replaced:
-        insert_at = 1 if result and str(result[0]).lstrip().startswith("[") else 0
-        result.insert(insert_at, f"{key}={value}")
-
-    return result
-
-
-def _section_for_base(base: dict, old_section: dict | None = None) -> dict:
-    name = str(base.get("name") or "").strip()
-    if not name:
-        raise RuntimeError("Не заполнено имя базы.")
-
-    name = name.replace("\r", " ").replace("\n", " ").replace("]", ")")
-    group = str(base.get("group") or "").strip().strip("/\\")
-    if group.casefold() == "без группы":
-        group = ""
-
-    connect_value = _connect_string(base)
-
-    if old_section is not None:
-        lines = list(old_section.get("lines") or [])
-        if lines and str(lines[0]).lstrip().startswith("["):
-            lines[0] = f"[{name}]"
-        else:
-            lines.insert(0, f"[{name}]")
-    else:
-        lines = [f"[{name}]"]
-
-    lines = _replace_value(lines, "Connect", connect_value)
-    lines = _replace_value(lines, "Folder", _folder_for_v8i(group))
-
-    values = _section_values({"lines": lines})
-    if "app" not in values:
-        lines.append("App=Auto")
-    if "version" not in values:
-        lines.append("Version=8.3")
-
-    return {"name": name, "lines": lines}
-
-
-def _render_document(document: dict) -> str:
-    newline = document.get("newline") or "\n"
-    lines = list(document.get("preamble") or [])
-
-    while lines and lines[-1] == "":
-        lines.pop()
-
-    for section in document.get("sections") or []:
-        section_lines = list(section.get("lines") or [])
-        while section_lines and section_lines[-1] == "":
-            section_lines.pop()
-        if not section_lines:
-            continue
-        if lines:
-            lines.append("")
-        lines.extend(section_lines)
-
-    text = newline.join(lines)
-    if text and not text.endswith(newline):
-        text += newline
-    return text
-
-
-def _write_document(path: Path, document: dict) -> bool:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    encoding = document.get("encoding") or "utf-8"
-    new_bytes = _render_document(document).encode(encoding)
-    old_bytes = path.read_bytes() if path.exists() else None
-
-    if old_bytes == new_bytes:
-        return False
-
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    if path.exists():
-        backup = path.with_name(path.name + f".updater1c_backup_{timestamp}")
-        shutil.copy2(path, backup)
-
-    temporary = path.with_name(path.name + f".tmp.{os.getpid()}")
-    try:
-        temporary.write_bytes(new_bytes)
-        if path.exists():
-            try:
-                os.chmod(temporary, path.stat().st_mode)
-            except Exception:
-                pass
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    try:
-        backups = sorted(
-            path.parent.glob(path.name + ".updater1c_backup_*"),
-            key=lambda item: item.stat().st_mtime_ns,
-            reverse=True,
-        )
-        for old_backup in backups[10:]:
-            old_backup.unlink()
-    except Exception:
-        pass
-
-    return True
-
-
 def _candidate_paths(window) -> list[Path]:
     result = []
     seen = set()
@@ -485,333 +411,310 @@ def _candidate_paths(window) -> list[Path]:
     return result
 
 
-def _primary_path(window, base: dict | None = None, create: bool = False) -> Path:
-    if isinstance(base, dict):
-        source = str(base.get("_source_v8i") or "").strip()
-        if source:
-            source_path = Path(source).expanduser()
-            if source_path.exists() or create:
-                return source_path
-
-    settings = getattr(window, "settings", None)
-    if not isinstance(settings, dict):
-        settings = {}
-        window.settings = settings
-
-    configured = str(settings.get("one_c_ibases_path") or "").strip()
-    if configured:
-        configured_path = Path(configured).expanduser()
-        if configured_path.exists() or create:
-            return configured_path
-
-    existing = []
-    for path in _candidate_paths(window):
-        try:
-            if path.is_file():
-                existing.append((path.stat().st_mtime_ns, path))
-        except Exception:
-            pass
-
-    if existing:
-        existing.sort(key=lambda item: item[0], reverse=True)
-        selected = existing[0][1]
-    else:
-        selected = Path.home() / ".1C" / "1cestart" / "ibases.v8i"
-
-    settings["one_c_ibases_path"] = str(selected)
-    try:
-        window.config["settings"] = settings
-        window.save_config_safe()
-    except Exception:
-        pass
-
-    return selected
-
-
-def _upsert(window, base: dict, old_base: dict | None = None) -> bool:
-    path = _primary_path(window, base=old_base or base, create=True)
-    document = _read_document(path)
-    new_key = _sync_key(base)
-    old_key = _sync_key(old_base) if isinstance(old_base, dict) else new_key
-
-    kept = []
-    target = None
-
-    for section in document["sections"]:
-        section_key = _section_key(section)
-        if section_key in (new_key, old_key):
-            if target is None:
-                target = section
+def _primary_path(window, base=None, create=False):
+    configured = window.settings.get("one_c_ibases_path")
+    default = Path.home() / ".1C" / "1cestart" / "ibases.v8i"
+    path = Path(configured).expanduser() if configured else default
+    if not configured and not default.exists():
+        path = next((p for p in _candidate_paths(window)
+                     if p.name.casefold() == "ibases.v8i" and p.is_file()
+                     and "backup" not in p.parent.name.casefold()), default)
+    if (path.name.casefold() != "ibases.v8i" or not path.is_absolute()
+            or path.resolve() != path or
+            not (Path.home().resolve() in path.parents or
+                 Path(tempfile.gettempdir()).resolve() in path.parents)):
+        raise ValueError("Для записи необходим личный ibases.v8i")
+    for cfg in {default.with_name("1cestart.cfg"), path.with_name("1cestart.cfg"),
+                Path("/opt/1cv8/conf/1cestart.cfg"), Path("/etc/1C/1cestart.cfg")}:
+        if not cfg.is_file():
             continue
-        kept.append(section)
+        data = cfg.read_bytes()
+        codec = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        for line in data.decode(codec).splitlines():
+            key, _, value = line.partition("=")
+            if key.strip().lower() != "commoninfobases":
+                continue
+            for source in value.split(";"):
+                shared = Path(source.strip().strip('"')).expanduser()
+                if not shared.is_absolute():
+                    shared = cfg.parent / shared
+                if shared.resolve() == path:
+                    raise ValueError("Список CommonInfoBases доступен только для чтения")
+    if base and (base.get("_v8i_external") or base.get("_source_v8i", str(path)) != str(path)):
+        raise ValueError("Общий список доступен только для чтения")
+    return path
 
-    kept.append(_section_for_base(base, target))
-    document["sections"] = kept
-    changed = _write_document(path, document)
 
+def _snapshot(base):
+    kind, connect = _kind_connect(base)
+    return {"name": str(base["name"]).strip(), "kind": kind, "connect": connect,
+            "group": base.get("group", "").strip("/") or "Без группы",
+            "platform_version": base.get("platform_version", ""),
+            "client_mode": base.get("client_mode") or "auto",
+            "user": base.get("user") or base.get("login") or ""}
+
+
+def _assign(base, external, path):
+    base.setdefault("_local_id", external.get("_v8i_id") or str(uuid.uuid4()))
+    base["_v8i_id"] = external.get("_v8i_id", "")
+    base["_v8i_external"] = external.get("_v8i_external", False)
     base["_source_v8i"] = str(path)
     base["source"] = "ibases.v8i"
-    return changed
+    base["_v8i_base"] = _snapshot(external)
+    _aliases(base)
 
 
-def _remove(window, base: dict) -> bool:
-    path = _primary_path(window, base=base, create=False)
-    if not path.exists():
-        return False
+def _match(base, items):
+    uid = base.get("_v8i_id")
+    if uid:
+        return next((pair for pair in items if pair[0]["_v8i_id"].casefold() == uid.casefold()), None)
+    local = base.get("_v8i_base") or base
+    options = [pair for pair in items if _kind_connect(pair[0]) == _kind_connect(local)]
+    if not options:
+        return None
+    for key in ("name", "user", "client_mode"):
+        if len(options) == 1:
+            break
+        if key in local:
+            same = [pair for pair in options if pair[0].get(key) == local[key]]
+            if same:
+                options = same
+    if len(options) != 1:
+        raise ValueError("Неоднозначное подключение без ID. Проверьте список 1С.")
+    return options[0]
 
-    target_key = _sync_key(base)
-    document = _read_document(path)
-    kept = []
-    removed = 0
 
+def _merge(base, external, ancestor):
+    local = _snapshot(base)
+    remote = _snapshot(external)
+    for field in remote:
+        if remote[field] == ancestor.get(field):
+            continue
+        if local[field] != ancestor.get(field) and local[field] != remote[field]:
+            raise RuntimeError("Одновременное изменение поля " + field)
+        local[field] = remote[field]
+    base.update(local)
+    _aliases(base)
+
+
+def _set_field(section, key, value):
+    if "\r" in value or "\n" in value:
+        raise ValueError("Недопустимый перевод строки")
+    lines = section["lines"]
+    for i, line in enumerate(lines):
+        match = re.match(r"^(\s*" + key + r"\s*=\s*)(.*)$", line, re.I)
+        if match:
+            old = match[2]
+            if key != "Connect" and old.startswith('"') and old.endswith('"'):
+                value = '"' + _escape(value) + '"'
+            lines[i] = match[1] + value
+            return
+    lines.append(key + "=" + value)
+
+
+def _patch_section(section, base, old):
+    values = _snapshot(base)
+    if re.search(r"(?i)(?:^|;)\s*(?:pwd|password)\s*=", values["connect"]):
+        raise ValueError("Пароль в подключении не допускается")
+    if not values["name"] or any(x in values["name"] for x in "\r\n]"):
+        raise ValueError("Недопустимое имя базы")
+    if old.get("name") != values["name"]:
+        section["name"] = values["name"]
+        section["lines"][0] = "[" + section["name"] + "]"
+    if any(values[k] != old.get(k) for k in ("kind", "connect", "user")):
+        original = _section_values(section).get("connect", "")
+        result = _connect_string(base)
+        # Keep additional connection attributes, including quoted semicolons.
+        if original:
+            parts = re.findall(r'((?:[^";]|"(?:[^"]|"")*")+)(?:;|$)', original)
+            for part in parts:
+                if part.partition("=")[0].strip().lower() not in ("file", "srvr", "ref", "ws", "wsurl", "web", "usr"):
+                    result += part + ";"
+        _set_field(section, "Connect", result)
+    if values["group"] != old.get("group"):
+        group = values["group"]
+        _set_field(section, "Folder", "/" if group == "Без группы" else _folder_for_v8i(group))
+    if values["client_mode"] != old.get("client_mode"):
+        _set_field(section, "App", {"thin": "ThinClient", "thick": "ThickClient",
+                                    "auto": "Auto"}[values["client_mode"]])
+    if values["platform_version"] != old.get("platform_version"):
+        version = values["platform_version"]
+        if version and not re.fullmatch(r"8(?:\.\d+){0,3}(?:\.\*)?", version):
+            raise ValueError("Недопустимая версия платформы")
+        if version or "version" in _section_values(section):
+            _set_field(section, "Version", version)
+
+
+def _pairs(document, path):
+    result = []
     for section in document["sections"]:
-        if _section_key(section) == target_key:
-            removed += 1
+        item = _section_item(section, path)
+        if item:
+            result.append((item, section))
+    return result
+
+
+def _sync_delta(window, before, after):
+    path = _primary_path(window)
+    document = _read_document(path)
+    pairs = _pairs(document, path)
+    previous = {_local_key(b): b for b in before if not _is_group(b)}
+    if len(previous) != sum(not _is_group(b) for b in before):
+        raise ValueError("Неоднозначные записи без идентификатора")
+    added = changed = removed = 0
+    for new in after:
+        if _is_group(new):
+            continue
+        old = previous.pop(_local_key(new), None)
+        if old is not None and _snapshot(new) == _snapshot(old):
+            continue
+        _primary_path(window, old or new, True)
+        match = _match(old, pairs) if old else None
+        if match:
+            ext, section = match
+            if ext["_v8i_external"]:
+                raise ValueError("Общая база доступна только для чтения")
+            _merge(new, ext, old.get("_v8i_base") or _snapshot(old))
+            _patch_section(section, new, _snapshot(ext))
+            changed += 1
         else:
-            kept.append(section)
-
-    if not removed:
-        return False
-
-    document["sections"] = kept
-    _write_document(path, document)
-    return True
-
-
-def _save_and_reload(window) -> None:
-    window.config["bases"] = window.bases
-    try:
-        window.save_config_safe()
-    except Exception:
-        from pathlib import Path as _Path
-        _Path(window.config_path).write_text(
-            __import__("json").dumps(window.config, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-    window._load_bases_tree()
-    try:
-        window.base_tree.expand_all()
-    except Exception:
-        pass
-    try:
-        window.update_bases_status()
-    except Exception:
-        pass
-
-
-def _restore(window, bases_snapshot) -> None:
-    window.bases = copy.deepcopy(bases_snapshot)
-    _save_and_reload(window)
-
-
-def _sync_delta(window, before: list, after: list) -> tuple[int, int, int]:
-    """
-    Синхронизирует изменения без позиционного сопоставления элементов.
-
-    Порядок баз в дереве не является идентификатором базы.
-    Сравнение выполняется исключительно по _sync_key().
-    """
-    before_real = [
-        item
-        for item in before
-        if isinstance(item, dict) and not _is_group(item)
-    ]
-
-    after_real = [
-        item
-        for item in after
-        if isinstance(item, dict) and not _is_group(item)
-    ]
-
-    before_by_key = {}
-    after_by_key = {}
-
-    before_order = []
-    after_order = []
-
-    for item in before_real:
-        key = _sync_key(item)
-        if key is None:
-            continue
-
-        if key not in before_by_key:
-            before_order.append(key)
-
-        before_by_key[key] = item
-
-    for item in after_real:
-        key = _sync_key(item)
-        if key is None:
-            continue
-
-        if key not in after_by_key:
-            after_order.append(key)
-
-        after_by_key[key] = item
-
-    added = 0
-    changed = 0
-    removed = 0
-
-    # Существующие базы:
-    # изменение порядка не считается изменением базы.
-    for key in after_order:
-        if key not in before_by_key:
-            continue
-
-        old = before_by_key[key]
-        new = after_by_key[key]
-
-        if old == new:
-            continue
-
-        _upsert(window, new, old_base=old)
-        changed += 1
-
-    # Новые базы.
-    for key in after_order:
-        if key in before_by_key:
-            continue
-
-        _upsert(window, after_by_key[key])
-        added += 1
-
-    # Удалённые базы.
-    for key in before_order:
-        if key in after_by_key:
-            continue
-
-        _remove(window, before_by_key[key])
-        removed += 1
-
+            if old and old.get("_v8i_base"):
+                raise RuntimeError("Внешняя запись удалена. Выполните синхронизацию.")
+            uid = new.get("_v8i_id") or str(uuid.uuid4())
+            section = {"lines": ["", "ID=" + uid], "name": ""}
+            _patch_section(section, new, {})
+            document["sections"].append(section)
+            added += 1
+        _assign(new, _section_item(section, path), path)
+    if len(previous) > 1:
+        raise RuntimeError("Массовое удаление из списка 1С отменено")
+    for old in previous.values():
+        _primary_path(window, old)
+        match = _match(old, pairs)
+        if match:
+            ext, section = match
+            if ext["_v8i_external"] or _snapshot(ext) != old.get("_v8i_base", _snapshot(old)):
+                raise RuntimeError("Удаление общей или изменённой записи отменено")
+            document["sections"].remove(section)
+            removed += 1
+    if removed and not document["sections"]:
+        document["bom"] = document["bom"] or b"\xef\xbb\xbf"
+    if added or changed or removed:
+        _commit(window, before, after, path, document)
     return added, changed, removed
 
 
+def _local_key(item):
+    return item.get("_local_id") or _sync_key(item)
 
-def _reconcile_from_v8i(window, automatic: bool) -> tuple[int, int, int]:
-    path = _primary_path(window, create=False)
+
+def _digest(data):
+    return None if data is None else hashlib.sha256(data).hexdigest()
+
+
+def recover_pending(config):
+    pending = config.get("_pending_v8i")
+    if not pending:
+        return False
+    path = Path(pending["path"])
+    current = _digest(path.read_bytes() if path.exists() else None)
+    if current == pending["new"]:
+        config["bases"] = pending["bases"]
+    elif current != pending["old"]:
+        raise RuntimeError("После сбоя список 1С изменился. Требуется сверка.")
+    del config["_pending_v8i"]
+    return True
+
+
+def _commit(window, before, after, path, doc):
+    # Existing config stays authoritative until the v8i rename succeeds.
+    # A restart resolves an interrupted transaction using the two hashes.
+    pending = {"path": str(path), "old": _digest(doc["raw"]),
+               "new": _digest(_bytes(doc)), "bases": after}
+    window.config["_pending_v8i"] = pending
+    window.bases = before
+    try:
+        if not window.save_config_safe():
+            raise OSError("Не удалось подготовить запись настроек")
+        _write_document(path, doc)
+    except Exception:
+        if _digest(path.read_bytes() if path.exists() else None) == pending["old"]:
+            window.config.pop("_pending_v8i", None)
+        raise
+    window.bases = after
+    window.config.pop("_pending_v8i", None)
+    window.config["bases"] = after
+    if not window.save_config_safe():
+        window.config["_pending_v8i"] = pending
+        raise OSError("Изменения списка записаны. Требуется восстановление при запуске.")
+
+
+def _save_and_reload(window):
+    window.config["bases"] = window.bases
+    if not window.save_config_safe():
+        raise OSError("Не удалось сохранить список баз")
+    window._load_bases_tree()
+
+
+def _reconcile_from_v8i(window, automatic):
+    flush = getattr(window, "flush_pending_tree_order", None)
+    if flush:
+        flush()
+    path = _primary_path(window)
     if not path.exists():
-        real_bases = [
-            item
-            for item in (window.bases or [])
-            if isinstance(item, dict) and not _is_group(item)
-        ]
-        if not real_bases:
-            _log(window, f"Файл списка баз 1С пока не создан: {path}")
+        if automatic:
             return 0, 0, 0
-
-        for item in real_bases:
-            _upsert(window, item)
-
-        window.config["bases"] = window.bases
-        window.save_config_safe()
-        _log(
-            window,
-            f"Создан список баз 1С: {path}; записано баз: {len(real_bases)}.",
-        )
-        return 0, len(real_bases), 0
-
-    imported = window.parse_ibases_v8i_file(path)
-    unique = {}
-    ordered_keys = []
-
-    for item in imported:
-        key = _sync_key(item)
-        if key is None:
-            continue
-
-        # ВАЖНО:
-        # файловая база должна импортироваться даже если её каталог
-        # сейчас не смонтирован или временно недоступен.
-        # Отсутствие каталога не означает удаление базы из списка 1С.
-        kind, connect = _kind_connect(item)
-
-        if key not in unique:
-            ordered_keys.append(key)
-        unique[key] = item
-
-    existing_by_key = {}
-    groups = []
-
-    for item in window.bases or []:
-        if not isinstance(item, dict):
-            continue
-        if _is_group(item):
-            groups.append(item)
-            continue
-        existing_by_key[_sync_key(item)] = item
-
-    merged = list(groups)
-    added = 0
+        if any(b.get("_v8i_base") for b in window.bases):
+            raise ValueError("Основной список 1С отсутствует. Создание копии отменено.")
+        result = _sync_delta(window, [], copy.deepcopy(window.bases))
+        _save_and_reload(window)
+        return result
+    pairs = _pairs(_read_document(path), path)
+    merged, missing = [], []
     updated = 0
-
-    controlled_fields = (
-        "name",
-        "group",
-        "kind",
-        "type",
-        "connect",
-        "server_name",
-        "db_name",
-        "source",
-        "_source_v8i",
-    )
-
-    for key in ordered_keys:
-        imported_item = unique[key]
-        old = existing_by_key.get(key)
-
-        if old is None:
-            merged.append(imported_item)
-            added += 1
+    original = window.bases
+    for old in original:
+        if _is_group(old) or old.get("_source_v8i", str(path)) != str(path):
+            merged.append(old)
             continue
-
-        result = dict(old)
-        for field in controlled_fields:
-            if field in imported_item:
-                result[field] = imported_item.get(field)
-
-        imported_user = str(
-            imported_item.get("user")
-            or imported_item.get("login")
-            or imported_item.get("username")
-            or ""
-        ).strip()
-        if imported_user:
-            result["user"] = imported_user
-            result["login"] = imported_user
-            result["username"] = imported_user
-
-        merged.append(result)
-        updated += 1
-
-    missing_existing = [
-        item
-        for key, item in existing_by_key.items()
-        if key not in unique
-    ]
-
-    if automatic:
-        # Startup sync должна быть неразрушающей.
-        # Временная ошибка разбора/доступности не означает,
-        # что пользователь действительно удалил базу.
-        merged.extend(missing_existing)
-        removed = 0
-    else:
-        removed = len(missing_existing)
-
-    window.bases = merged
-    _save_and_reload(window)
-
-    mode = "Автосинхронизация" if automatic else "Синхронизация"
-    _log(
-        window,
-        f"{mode} со списком баз 1С завершена: "
-        f"добавлено {added}, обновлено {updated}, удалено {removed}. "
-        f"Файл: {path}",
-    )
-    return added, updated, removed
+        match = _match(old, pairs)
+        if not match:
+            if old.get("_v8i_base") and not automatic:
+                if old.get("_v8i_id") and _snapshot(old) != old["_v8i_base"]:
+                    raise ValueError("Запись удалена извне и изменена локально")
+                missing.append(old)
+            else:
+                merged.append(old)
+            continue
+        pairs.remove(match)
+        external, _ = match
+        item = dict(old)
+        if old.get("_v8i_base"):
+            # Older files may not represent the local presentation group.
+            if not old.get("_v8i_id"):
+                external["group"] = old.get("group", external["group"])
+            _merge(item, external, old["_v8i_base"])
+        else:
+            # First import must preserve explicit local choices.
+            for field, value in _snapshot(external).items():
+                if field not in item:
+                    item[field] = value
+        _assign(item, external, path)
+        merged.append(item)
+        updated += item != old
+    if len(missing) > 1:
+        raise RuntimeError("Отменено массовое удаление. Проверьте источник списка 1С.")
+    for item, _ in pairs:
+        _assign(item, item, path)
+        merged.append(item)
+    if merged != original:
+        window.bases = merged
+        try:
+            _save_and_reload(window)
+        except Exception:
+            window.bases = window.config["bases"] = original
+            raise
+    return len(pairs), updated, len(missing)
 
 
 def _on_sync_with_1c_list(self, *_):
@@ -857,10 +760,9 @@ def _on_delete_selected_base(self, *_):
             _log(self, f"Удаление отменено: {name}")
             return
 
-        removed_from_v8i = _remove(self, base)
-
-        del self.bases[index]
-        _save_and_reload(self)
+        removed_from_v8i = bool(base.get("_v8i_base"))
+        self.commit_base_changes(self.bases[:index] + self.bases[index + 1:])
+        self._load_bases_tree()
 
         try:
             self._loading_base_credentials = True
@@ -918,13 +820,25 @@ def _on_key_press(self, _tree, event):
     return False
 
 
+def commit_base_changes(window, after):
+    before = window.bases
+    try:
+        _sync_delta(window, before, after)
+        if window.bases is not after:
+            window.bases = after
+            if not window.save_config_safe():
+                raise OSError("Не удалось записать список баз")
+    except Exception:
+        if "_pending_v8i" not in window.config:
+            window.bases = window.config["bases"] = before
+        raise
+
+
 def install(main_window_class) -> None:
     if getattr(main_window_class, "_u1c_ibases_patch_id", "") == PATCH_ID:
         return
 
     original_init = main_window_class.__init__
-    original_add = main_window_class.on_add_base
-    original_edit = main_window_class.on_edit_base
 
     def patched_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
@@ -949,69 +863,8 @@ def install(main_window_class) -> None:
 
         GLib.idle_add(startup_sync)
 
-    def patched_add(self, *args, **kwargs):
-        before = copy.deepcopy(list(self.bases or []))
-        result = original_add(self, *args, **kwargs)
-        after = copy.deepcopy(list(self.bases or []))
-
-        if before == after:
-            return result
-
-        try:
-            added, changed, removed = _sync_delta(self, before, self.bases)
-            self.config["bases"] = self.bases
-            self.save_config_safe()
-            if added or changed or removed:
-                _log(
-                    self,
-                    "Список баз 1С обновлён после добавления: "
-                    f"добавлено {added}, изменено {changed}, удалено {removed}.",
-                )
-        except Exception as exc:
-            _restore(self, before)
-            message = f"{type(exc).__name__}: {exc}"
-            _log(self, f"Добавление отменено из-за ошибки записи списка 1С: {message}")
-            _show_error(
-                self,
-                "Не удалось зарегистрировать базу в списке 1С",
-                message,
-            )
-
-        return result
-
-    def patched_edit(self, *args, **kwargs):
-        before = copy.deepcopy(list(self.bases or []))
-        result = original_edit(self, *args, **kwargs)
-        after = copy.deepcopy(list(self.bases or []))
-
-        if before == after:
-            return result
-
-        try:
-            added, changed, removed = _sync_delta(self, before, self.bases)
-            self.config["bases"] = self.bases
-            self.save_config_safe()
-            if added or changed or removed:
-                _log(
-                    self,
-                    "Список баз 1С обновлён после изменения свойств: "
-                    f"добавлено {added}, изменено {changed}, удалено {removed}.",
-                )
-        except Exception as exc:
-            _restore(self, before)
-            message = f"{type(exc).__name__}: {exc}"
-            _log(self, f"Изменение отменено из-за ошибки записи списка 1С: {message}")
-            _show_error(
-                self,
-                "Не удалось обновить базу в списке 1С",
-                message,
-            )
-
-        return result
-
     main_window_class.__init__ = patched_init
-    main_window_class.on_add_base = patched_add
-    main_window_class.on_edit_base = patched_edit
+    main_window_class.commit_base_changes = commit_base_changes
     main_window_class.on_sync_with_1c_list = _on_sync_with_1c_list
     main_window_class.on_delete_selected_base_stub = _on_delete_selected_base
     main_window_class.on_base_tree_key_press = _on_key_press
@@ -1212,8 +1065,7 @@ def _u1c_shift_delete_file_base(window):
         Path("/media"),
         Path("/run"),
         home,
-        Path("/mnt/DataStore"),
-        Path("/mnt/DataStore/bases"),
+        Path(str(Path.home() / "1c-bases")),
     }
 
     forbidden_resolved = set()
@@ -1224,7 +1076,7 @@ def _u1c_shift_delete_file_base(window):
         except Exception:
             forbidden_resolved.add(item)
 
-    if resolved in forbidden_resolved or len(resolved.parts) < 4:
+    if resolved in forbidden_resolved or resolved.is_mount() or len(resolved.parts) < 4:
         show_message(
             Gtk.MessageType.ERROR,
             "Опасный путь",

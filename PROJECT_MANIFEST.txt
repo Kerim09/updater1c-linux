@@ -1,9 +1,37 @@
-Проект: updater1c-linux
-Текущий релиз: 1.2.20
-Основание релиза: исправление авторизованного скачивания обновлений с dl*.1c.ru
-Дата формирования: 2026-09-01
+Обновлятор 1С Linux
+Текущий релиз: 1.2.24-test.1
+Статус TEST
 
-=== Файлы проекта ===
+Файлы исходного архива
+.gitattributes
+.gitignore
+CHANGELOG.md
+P0_P1_CHANGELOG.md
+P0_P1_WORK_PLAN.md
+PROJECT_MANIFEST.txt
+PUBLISH_RELEASE_1.2.14.md
+PUBLISH_RELEASE_1.2.15.md
+PUBLISH_RELEASE_1.2.16.md
+PUBLISH_RELEASE_1.2.17.md
+PUBLISH_RELEASE_1.2.18.md
+PUBLISH_RELEASE_1.2.19.md
+PUBLISH_RELEASE_1.2.20.md
+PUBLISH_RELEASE_1.2.21.md
+PUBLISH_RELEASE_1.2.22.md
+README.md
+RELEASE_NOTES_v1.2.12.md
+RELEASE_NOTES_v1.2.13.md
+RELEASE_NOTES_v1.2.14.md
+RELEASE_NOTES_v1.2.15.md
+RELEASE_NOTES_v1.2.16.md
+RELEASE_NOTES_v1.2.17.md
+RELEASE_NOTES_v1.2.18.md
+RELEASE_NOTES_v1.2.19.md
+RELEASE_NOTES_v1.2.20.md
+RELEASE_NOTES_v1.2.21.md
+RELEASE_NOTES_v1.2.22.md
+RELEASE_NOTES_v1.2.24-test.1.md
+VERSION
 assets/updater1c-linux.svg
 assets/updater1c.png
 core/__init__.py
@@ -27,35 +55,34 @@ gtk_port/updater1c_ops_ui_bridge.py
 gtk_port/updater1c_restore_plugin.py
 gtk_port/updater1c_update_chain_patch.py
 make_updater1c_gtk_installer.sh
+packaging/linux/io.github.kerim.updater1clinux.desktop
 packaging/linux/io.github.kerim1c.updater1clinux.desktop
 packaging/linux/io.github.kerim1c.updater1clinux.gtk.desktop
-packaging/linux/io.github.kerim.updater1clinux.desktop
+packaging/linux/runtime_transaction.py
 packaging/linux/uninstall-updater1c-linux.sh
 packaging/linux/updater1c-gtk-gui
 packaging/linux/updater1c-linux
 packaging/linux/updater1c-linux.desktop
-P0_P1_CHANGELOG.md
-P0_P1_WORK_PLAN.md
-PUBLISH_RELEASE_1.2.14.md
-PUBLISH_RELEASE_1.2.15.md
-PUBLISH_RELEASE_1.2.19.md
-README.md
-RELEASE_NOTES_v1.2.12.md
-RELEASE_NOTES_v1.2.13.md
-RELEASE_NOTES_v1.2.14.md
-RELEASE_NOTES_v1.2.15.md
-RELEASE_NOTES_v1.2.19.md
-RELEASE_NOTES_v1.2.20.md
 requirements.txt
+tests/gtk_cycle_driver.py
 tests/run_credentials_tests.sh
+tests/test_async_config_download.py
+tests/test_audit_integrity.py
 tests/test_credentials_persistence_unittest.py
+tests/test_download_boundaries.py
+tests/test_gtk_cycles.py
 tests/test_onec_download_client.py
 tests/test_onec_releases_client.py
 tests/test_p0_p1_interface.py
+tests/test_platform_policy.py
 tests/test_release_1_2_12_gtk_plugins.py
 tests/test_release_1_2_13_batch_check.py
-tests/test_secret_service_backends.py
-VERSION
-
-PUBLISH_RELEASE_1.2.20.md
+tests/test_release_1_2_18_platform_resolver.py
+tests/test_release_1_2_19_launch_params_catalog.py
 tests/test_release_1_2_20_launch_params_catalog.py
+tests/test_release_1_2_21_patch_cleanup.py
+tests/test_release_1_2_22_order_password.py
+tests/test_runtime_install.py
+tests/test_secret_service_backends.py
+tests/test_update_patch_cleanup.py
+tests/test_v8i_roundtrip.py

@@ -312,6 +312,8 @@ def _extract_base_from_values(values) -> dict:
         if maybe_config != info["version"] and maybe_config != info["path"]:
             info["config"] = maybe_config
 
+    if len(values) >= 9 and isinstance(values[0], bool):
+        info["platform"] = str(values[6] or "")
     return info
 
 
@@ -520,45 +522,11 @@ def _with_xvfb(cmd: list[str]) -> list[str]:
     return cmd
 
 
-def _find_1c_exe(mod, base: dict) -> str:
-    try:
-        exe = mod._find_1c_exe(base.get("platform") or "")
-        if exe:
-            return exe
-    except Exception:
-        pass
-
-    candidates = []
-
-    for root in (
-        Path("/opt/1cv8/x86_64"),
-        Path("/opt/1cv8/i386"),
-        Path("/opt/1C/v8.3/x86_64"),
-        Path("/opt/1C/v8.3/i386"),
-        Path("/opt/1C/v8.5/x86_64"),
-        Path("/opt/1C/v8.5/i386"),
-    ):
-        try:
-            if root.exists():
-                candidates.extend(root.glob("*/1cv8"))
-        except Exception:
-            pass
-
-    for name in ("1cv8", "1cv8c"):
-        exe = shutil.which(name)
-        if exe:
-            candidates.append(Path(exe))
-
-    def version_tuple(p: Path):
-        m = re.search(r"(\d+\.\d+\.\d+\.\d+)", str(p))
-        if not m:
-            return (0, 0, 0, 0)
-        return tuple(int(x) for x in m.group(1).split("."))
-
-    candidates = [p for p in candidates if Path(p).exists()]
-    candidates.sort(key=version_tuple, reverse=True)
-
-    return str(candidates[0]) if candidates else ""
+def _find_1c_exe(base: dict) -> str:
+    record = dict(base)
+    record.setdefault("kind", base.get("type") or "file")
+    record.setdefault("connect", base.get("path") or "")
+    return _G["select_platform_exe_for_base"](record, base.get("_settings", {}), "DESIGNER")
 
 
 def _settings_backup_root() -> Path:
@@ -593,7 +561,7 @@ def _settings_backup_root() -> Path:
     except Exception:
         pass
 
-    return Path("/mnt/DataStore/Updater1C/1c-backups")
+    return Path(str(Path.home() / "Updater1C" / "1c-backups"))
 
 
 def _base_backup_dir(base: dict) -> Path:
@@ -867,11 +835,11 @@ def _reports_dir() -> Path:
     except Exception:
         pass
 
-    return Path("/mnt/DataStore/Updater1C/1c-update-reports")
+    return Path(str(Path.home() / "Updater1C" / "1c-update-reports"))
 
 
 def _restore_dt(mod, base: dict, archive_path: Path, user: str, password: str):
-    onec = _find_1c_exe(mod, base)
+    onec = _find_1c_exe(base)
     if not onec:
         raise RuntimeError("Не найден исполняемый файл 1С 1cv8")
 
@@ -907,8 +875,6 @@ def _restore_dt(mod, base: dict, archive_path: Path, user: str, password: str):
 
     if user:
         cmd.append("/N" + user)
-    if password:
-        cmd.append("/P" + password)
 
     cmd.extend(["/RestoreIB", str(archive_path), "/Out", str(log_file), "-NoTruncate"])
 

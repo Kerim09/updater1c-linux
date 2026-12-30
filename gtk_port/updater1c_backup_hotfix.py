@@ -281,7 +281,7 @@ def _open_backup_dialog_fixed(mod, parent, base: dict):
     release = _release_from_base(base)
 
     settings = getattr(parent, "settings", None) or {}
-    backup_root = settings.get("backup_dir") or settings.get("backups_dir") or "/mnt/DataStore/Updater1C/1c-backups"
+    backup_root = settings.get("backup_dir") or settings.get("backups_dir") or str(Path.home() / "Updater1C" / "1c-backups")
     default_dir = Path(backup_root).expanduser() / base_name
     default_dir.mkdir(parents=True, exist_ok=True)
 

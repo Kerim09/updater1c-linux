@@ -8,6 +8,7 @@ Content-Disposition, размер и временный ``.part``-файл.
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import re
@@ -40,6 +41,7 @@ class OneCReleasesClient:
         self.password = str(password or "")
         self.project_nick = str(project_nick or "Platform83")
         self.session = requests.Session()
+        self.session.trust_env = False
         self.session.headers.update({
             "User-Agent": f"updater1c-linux/{_application_version()}",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -65,114 +67,102 @@ class OneCReleasesClient:
             or ("логин" in low and "пароль" in low and "releases.1c.ru" not in low)
         )
 
+    def _auth(self):
+        # requests uses Latin-1 for tuples. The portal also accepts UTF-8.
+        if (self.login + self.password).isascii():
+            return (self.login, self.password)
+        token = base64.b64encode(f"{self.login}:{self.password}".encode()).decode()
+        def attach(request):
+            request.headers["Authorization"] = "Basic " + token
+            return request
+        return attach
+
+    @staticmethod
+    def _check_origin(url, hosts=("releases.1c.ru",)):
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.netloc.lower() not in hosts or "\\" in url:
+            raise RuntimeError("Недопустимый адрес сервиса 1С")
+
     def _get_ticket(self, service_nick: str) -> str:
         self._require_credentials()
-        response = self.session.post(
-            self.LOGIN_URL + "/rest/public/ticket/get",
-            auth=(self.login, self.password),
-            headers={"Content-Type": "application/json"},
-            data=json.dumps({
-                "login": self.login,
-                "password": self.password,
-                "serviceNick": service_nick,
-            }, ensure_ascii=False).encode("utf-8"),
-            timeout=60,
-            allow_redirects=True,
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(f"ticket/get: HTTP {response.status_code}: {response.text[:600]}")
+        try:
+            response = self.session.post(
+                self.LOGIN_URL + "/rest/public/ticket/get", auth=self._auth(),
+                headers={"Content-Type": "application/json"},
+                data=json.dumps({"login": self.login, "password": self.password,
+                                 "serviceNick": service_nick}, ensure_ascii=False).encode(),
+                timeout=45, allow_redirects=False)
+        except Exception as exc:
+            raise RuntimeError(f"ticket/get: {type(exc).__name__}") from None
+        if response.status_code != 200:
+            raise RuntimeError(f"ticket/get: HTTP {response.status_code}")
         try:
             data = response.json()
-        except Exception as exc:
-            raise RuntimeError("login.1c.ru вернул не JSON при получении ticket.") from exc
-        ticket = data.get("ticket") or data.get("Ticket") or data.get("token")
+            ticket = data.get("ticket") or data.get("Ticket") or data.get("token")
+        except (ValueError, AttributeError):
+            ticket = None
         if not ticket:
-            raise RuntimeError(f"login.1c.ru не вернул ticket: {data}")
+            raise RuntimeError("Сервис не выдал билет доступа к каталогу.")
         return str(ticket)
 
-    def _activate_ticket(self, service_url: str) -> None:
-        ticket = self._get_ticket("releases.1c.ru")
-        auth_url = self.LOGIN_URL + "/ticket/auth?" + urlencode({
-            "token": ticket,
-            "service": service_url,
-        })
-        response = self.session.get(
-            auth_url,
-            timeout=60,
-            allow_redirects=True,
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(f"ticket/auth: HTTP {response.status_code}: {response.text[:600]}")
+    def _request(self, url, *, stream=False, auth=True):
+        for _ in range(10):
+            self._check_origin(url, ("releases.1c.ru", "login.1c.ru"))
+            try:
+                response = self.session.get(
+                    url, auth=self._auth() if auth else None, timeout=90,
+                    allow_redirects=False, stream=stream)
+            except Exception as exc:
+                raise RuntimeError(f"Каталог 1С: {type(exc).__name__}") from None
+            if response.status_code not in (301, 302, 303, 307, 308):
+                return response
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                raise RuntimeError("Пустой переход каталога")
+            url = urljoin(url, location)
+            auth = False
+        raise RuntimeError("Слишком много перенаправлений в каталоге")
 
-        # Повторное открытие целевого сервиса нужно для установки cookie
-        # releases.1c.ru после ticket/auth.
-        probe = self.session.get(
-            service_url,
-            auth=(self.login, self.password),
-            timeout=60,
-            allow_redirects=True,
-        )
-        if probe.status_code >= 400:
-            raise RuntimeError(f"releases.1c.ru после ticket/auth: HTTP {probe.status_code}")
-        self._authenticated = not self._is_login_page(probe, probe.text)
+    def _activate_ticket(self, service_url: str) -> None:
+        self._check_origin(service_url)
+        ticket = self._get_ticket("releases.1c.ru")
+        response = self._request(self.LOGIN_URL + "/ticket/auth?" + urlencode({
+            "token": ticket, "service": service_url}), auth=False)
+        if response.status_code >= 400:
+            raise RuntimeError(f"ticket/auth: HTTP {response.status_code}")
+        self._authenticated = not self._is_login_page(response, response.text)
+        if not self._authenticated:
+            raise RuntimeError("Портал требует интерактивного входа.")
 
     def _ensure_auth(self) -> None:
         if self._authenticated:
             return
         self._require_credentials()
-
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", self.project_nick):
+            raise ValueError("Неверный код продукта")
         target = self.BASE_URL + "/project/" + self.project_nick
-        try:
-            probe = self.session.get(target, auth=(self.login, self.password), timeout=30, allow_redirects=True)
-            if probe.status_code == 200 and not self._is_login_page(probe, probe.text):
-                self._authenticated = True
-                return
-        except Exception:
-            pass
-
-        errors = []
-        for service_url in (
-            self.BASE_URL + "/public/security_check",
-            target,
-        ):
-            try:
-                self._activate_ticket(service_url)
-                if self._authenticated:
-                    return
-            except Exception as exc:
-                errors.append(f"{service_url}: {type(exc).__name__}: {exc}")
-
-        raise RuntimeError(
-            "Не удалось авторизоваться на releases.1c.ru через ticket. "
-            + ("; ".join(errors[-2:]) if errors else "Проверьте доступ ИТС.")
-        )
+        probe = self._request(target)
+        if probe.status_code == 200 and not self._is_login_page(probe, probe.text):
+            self._authenticated = True
+        elif probe.status_code == 401 or self._is_login_page(probe, probe.text):
+            self._activate_ticket(target)
+        else:
+            raise RuntimeError(f"Каталог 1С: HTTP {probe.status_code}")
 
     def get(self, url: str, *, stream: bool = False):
-        self._ensure_auth()
         absolute = self._absolute(url)
-        response = self.session.get(
-            absolute,
-            auth=(self.login, self.password),
-            timeout=180,
-            allow_redirects=True,
-            stream=stream,
-        )
-        body = "" if stream else (response.text or "")
-        if response.status_code == 401 or self._is_login_page(response, body):
+        self._check_origin(absolute)
+        self._ensure_auth()
+        response = self._request(absolute, stream=stream)
+        if response.status_code == 401 or self._is_login_page(response, "" if stream else response.text):
+            response.close()
             self._authenticated = False
-            self._activate_ticket(absolute)
-            response = self.session.get(
-                absolute,
-                auth=(self.login, self.password),
-                timeout=180,
-                allow_redirects=True,
-                stream=stream,
-            )
-            body = "" if stream else (response.text or "")
-        if self._is_login_page(response, body):
-            raise RuntimeError(f"releases.1c.ru вернул страницу авторизации: {absolute}")
-        if response.status_code >= 400:
-            raise RuntimeError(f"releases.1c.ru: HTTP {response.status_code}: {absolute}\n{body[:800]}")
+            self._activate_ticket(self.BASE_URL + "/project/" + self.project_nick)
+            response = self._request(absolute, stream=stream)
+        if response.status_code >= 400 or self._is_login_page(response, "" if stream else response.text):
+            response.close()
+            raise RuntimeError(f"releases.1c.ru: HTTP {response.status_code}, проверьте доступ")
         return response
 
     @staticmethod
@@ -188,29 +178,22 @@ class OneCReleasesClient:
 
     def platform_versions(self) -> list[str]:
         self._ensure_auth()
-        pages = [self.BASE_URL + "/project/" + self.project_nick, self.BASE_URL + "/total"]
-        versions: set[str] = set()
+        response = self.get("/project/" + self.project_nick)
         self._version_links = {}
-        pattern = re.compile(r"\b(?:8\.3|8\.5)\.\d+\.\d+\b")
+        for href, _ in self._links(response.url, response.text):
+            version = self._version_link(href, "version_files")
+            if version and re.fullmatch(r"8\.(?:3|5)\.\d+\.\d+", version):
+                self._version_links.setdefault(version, href)
+        return sorted(self._version_links, key=self._version_key, reverse=True)
 
-        for page in pages:
-            try:
-                response = self.get(page)
-            except Exception:
-                continue
-            body = response.text or ""
-            for href, title in self._links(response.url, body):
-                combined = href + " " + title
-                query = parse_qs(urlparse(href).query)
-                candidates = list(query.get("ver", [])) + pattern.findall(combined)
-                for version in candidates:
-                    if version.startswith(("8.3.", "8.5.")):
-                        versions.add(version)
-                        if "version_files" in href or "version_file" in href:
-                            self._version_links.setdefault(version, href)
-            versions.update(pattern.findall(body))
-
-        return sorted(versions, key=self._version_key, reverse=True)
+    def _version_link(self, href, page):
+        parsed = urlparse(href)
+        query = parse_qs(parsed.query)
+        if (parsed.scheme == "https" and parsed.netloc == "releases.1c.ru"
+                and parsed.path == "/" + page and query.get("nick") == [self.project_nick]
+                and len(query.get("ver", [])) == 1):
+            return query["ver"][0]
+        return ""
 
     def version_files_url(self, version: str) -> str:
         version = str(version or "").strip()
@@ -225,14 +208,13 @@ class OneCReleasesClient:
         seen = set()
 
         for href, title in self._links(response.url, response.text or ""):
-            low = href.lower()
-            if "version_file" not in low:
+            if self._version_link(href, "version_file") != version:
                 continue
             if href in seen:
                 continue
             seen.add(href)
             query = parse_qs(urlparse(href).query)
-            raw_path = unquote((query.get("path") or [""])[0]).replace("\\", "/")
+            raw_path = (query.get("path") or [""])[0].replace("\\", "/")
             filename = Path(raw_path).name if raw_path else ""
             result.append({
                 "version": version,

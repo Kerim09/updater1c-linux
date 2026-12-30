@@ -642,7 +642,7 @@ def install(ns):
 
         def make_file_1cd_backup_for_update_zip(self, log, base: dict, release: str) -> Path:
             one_cd = self.file_base_1cd_path(base)
-            backup_root = Path(self.settings.get("backup_dir") or self.settings.get("backups_dir") or "/mnt/DataStore/Updater1C/1c-backups").expanduser()
+            backup_root = Path(self.settings.get("backup_dir") or self.settings.get("backups_dir") or str(Path.home() / "Updater1C" / "1c-backups")).expanduser()
             out_dir = backup_root / safe_name(base.get("name") or "base")
             out_dir.mkdir(parents=True, exist_ok=True)
 

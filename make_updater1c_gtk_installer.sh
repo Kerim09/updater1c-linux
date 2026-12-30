@@ -1,224 +1,129 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+exec /usr/bin/python3 -I - <<'PY'
+"""Reproducible archives. Only Git objects of a single commit enter either output."""
+import ast
+import gzip
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
-APP_ID="updater1c-linux"
-INSTALL_DIR="/opt/${APP_ID}"
-DESKTOP_ID="io.github.kerim.updater1clinux.desktop"
-OUT="$ROOT/dist/${APP_ID}-${VERSION}.run"
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 
-fail() { echo "ОШИБКА: $*" >&2; exit 1; }
-need_file() { [[ -f "$ROOT/$1" ]] || fail "Не найден обязательный файл: $1"; }
+def git(*args):
+    return subprocess.check_output(["git", *args])
 
-need_file VERSION
-need_file gtk_port/updater1c_gtk.py
-need_file core/onec_releases_client.py
-need_file core/onec_download_client.py
-need_file assets/updater1c.png
-need_file packaging/linux/updater1c-linux
-need_file packaging/linux/io.github.kerim.updater1clinux.desktop
 
-mkdir -p "$ROOT/dist" "$WORK/stage/opt/$APP_ID" \
-  "$WORK/stage/usr/local/bin" \
-  "$WORK/stage/usr/share/applications" \
-  "$WORK/stage/usr/share/icons/hicolor/256x256/apps"
+commit = git("rev-parse", "--verify", "HEAD").decode().strip()
+files = git("ls-tree", "-r", "--name-only", commit).decode().splitlines()
+if git("diff", "--name-only", commit, "--", "VERSION", "core", "gtk_port", "packaging",
+       "assets", "make_updater1c_gtk_installer.sh", "README.md", "PROJECT_MANIFEST.txt"):
+    raise SystemExit("Зафиксируйте изменения перед сборкой")
 
-echo "== Сборка GTK-установщика $VERSION =="
-echo "Исходники: $ROOT"
-echo "Результат: $OUT"
 
-echo "[1/6] Копирование GTK runtime"
-cp -a "$ROOT/core" "$WORK/stage/opt/$APP_ID/"
-cp -a "$ROOT/gtk_port" "$WORK/stage/opt/$APP_ID/"
-cp "$ROOT/VERSION" "$WORK/stage/opt/$APP_ID/"
-cp "$ROOT/assets/updater1c.png" "$WORK/stage/opt/$APP_ID/"
-cp "$ROOT/assets/updater1c-linux.svg" "$WORK/stage/opt/$APP_ID/" 2>/dev/null || true
-cp "$ROOT/README.md" "$WORK/stage/opt/$APP_ID/" 2>/dev/null || true
-cp "$ROOT/RELEASE_NOTES_v${VERSION}.md" "$WORK/stage/opt/$APP_ID/" 2>/dev/null || true
+def read(path):
+    if path not in files:
+        raise ValueError("Файл отсутствует в коммите " + path)
+    return git("show", commit + ":" + path)
 
-echo "[2/6] Очистка payload от старых веток и кэшей"
-find "$WORK/stage/opt/$APP_ID" -type d -name __pycache__ -prune -exec rm -rf {} +
-find "$WORK/stage/opt/$APP_ID/gtk_port" -type f \
-  \( -name '*.pyc' -o -name '*.bak' -o -name '*.backup*' -o -name '*.before_*' \) -delete
-rm -f "$WORK/stage/opt/$APP_ID/gtk_port/run-gtk.sh"
 
-echo "[3/6] Установка launcher, desktop-файла и иконки"
-install -m 0755 "$ROOT/packaging/linux/updater1c-linux" \
-  "$WORK/stage/usr/local/bin/updater1c-linux"
-install -m 0644 "$ROOT/packaging/linux/io.github.kerim.updater1clinux.desktop" \
-  "$WORK/stage/usr/share/applications/$DESKTOP_ID"
-install -m 0644 "$ROOT/assets/updater1c.png" \
-  "$WORK/stage/usr/share/icons/hicolor/256x256/apps/updater1c-linux.png"
+version = read("VERSION").decode().strip()
+if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?", version):
+    raise SystemExit("Недопустимый номер версии")
+project = "updater1c-linux-" + version
+notes = f"RELEASE_NOTES_v{version}.md"
+base = Path.cwd()
+for name in (".backups", ".backups/temp", "dist"):
+    folder = base / name
+    if folder.is_symlink():
+        raise SystemExit("Недопустимая ссылка " + name)
+    folder.mkdir(exist_ok=True, mode=0o700)
+    info = folder.stat()
+    if info.st_uid != os.getuid() or (name == ".backups" and info.st_mode & 0o077):
+        raise SystemExit("Проверьте владельца и права " + name)
+work = base / ".backups/temp"
+source = {}
+with tarfile.open(fileobj=io.BytesIO(git("archive", "--format=tar", commit))) as archive:
+    for item in archive:
+        if item.isdir():
+            continue
+        path = item.name
+        if not item.isfile() or any(part in path.split("/") for part in
+               (".backups", "dist", "__pycache__", "venv", "backups")):
+            raise ValueError("Недопустимый объект " + path)
+        if re.search(r"(?i)(?:\.bak|\.backup|\.before|\.orig|~$|\.pyc$|\.log$|\.v8i$|\.1cd$|\.cfu?$|\.dt$|\.zip$|\.run$)", path):
+            raise ValueError("Не публикуется " + path)
+        blob = archive.extractfile(item).read()
+        if path.endswith(".py"):
+            ast.parse(blob, path)
+        source[path] = blob, 0o755 if item.mode & 0o111 else 0o644
 
-[[ "$(find "$WORK/stage/usr/share/applications" -type f -name '*.desktop' | wc -l)" -eq 1 ]] \
-  || fail "В payload должен быть ровно один desktop-файл"
 
-echo "[4/6] Проверка GTK и Python"
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
-  "$ROOT/gtk_port/updater1c_gtk.py" \
-  "$ROOT/core/onec_releases_client.py" \
-  "$ROOT/core/onec_download_client.py" \
-  "$ROOT/gtk_port/u1c_credentials_session.py" \
-  "$ROOT/gtk_port/u1c_secret_service.py"
-bash -n "$ROOT/packaging/linux/updater1c-linux"
+def make_archive(entries):
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as tar:
+            for name in sorted(entries):
+                data, mode = entries[name]
+                info = tarfile.TarInfo(name)
+                info.mode, info.size = mode, len(data)
+                tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
 
-echo "[5/6] Формирование self-extracting installer"
-tar -C "$WORK/stage" -czf "$WORK/payload.tar.gz" .
 
-cat > "$OUT" <<'INSTALLER'
-#!/usr/bin/env bash
-set -Eeuo pipefail
+def store(name, data, mode=0o644):
+    path = base / "dist" / name
+    if path.is_symlink() or (path.exists() and path.read_bytes() != data):
+        raise FileExistsError("Артефакт с таким именем уже существует " + name)
+    if path.exists():
+        return
+    with tempfile.NamedTemporaryFile(dir=work, prefix=version+"-", delete=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fchmod(tmp.fileno(), mode)
+        os.fsync(tmp.fileno())
+    try:
+        os.link(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
-APP_ID="updater1c-linux"
-APP_NAME="Обновлятор 1С Linux"
-INSTALL_DIR="/opt/${APP_ID}"
-BIN_PATH="/usr/local/bin/${APP_ID}"
-DESKTOP_ID="io.github.kerim.updater1clinux.desktop"
-DESKTOP_PATH="/usr/share/applications/${DESKTOP_ID}"
-STAMP="$(date +%Y%m%d_%H%M%S)"
-LOG="/tmp/${APP_ID}-install-${STAMP}.log"
 
-if [[ "$(id -u)" -ne 0 ]]; then
-    if command -v pkexec >/dev/null 2>&1; then
-        exec pkexec /bin/bash "$0" "$@"
-    fi
-    exec sudo -H /bin/bash "$0" "$@"
-fi
-
-exec > >(tee -a "$LOG") 2>&1
-
-fail() { echo "ОШИБКА: $*" >&2; exit 1; }
-step() { echo; echo "== $* =="; }
-
-TARGET_UID="${SUDO_UID:-${PKEXEC_UID:-}}"
-if [[ -z "$TARGET_UID" || "$TARGET_UID" == "0" ]]; then
-    TARGET_UID="$(id -u 2>/dev/null || echo 0)"
-fi
-TARGET_USER="$(getent passwd "$TARGET_UID" | cut -d: -f1 || true)"
-TARGET_HOME="$(getent passwd "$TARGET_UID" | cut -d: -f6 || true)"
-TARGET_HOME="${TARGET_HOME:-/root}"
-TARGET_GID="$(id -g "$TARGET_USER" 2>/dev/null || echo "$TARGET_UID")"
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-step "Проверка системных зависимостей"
-command -v python3 >/dev/null 2>&1 || fail "Не найден python3"
-if ! python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' >/dev/null 2>&1 \
-   || ! python3 -c 'import requests' >/dev/null 2>&1 \
-   || ! python3 -c 'import secretstorage' >/dev/null 2>&1 \
-   || ! command -v secret-tool >/dev/null 2>&1; then
-    command -v apt-get >/dev/null 2>&1 || fail "Не хватает GTK/requests/Secret Service, а apt-get недоступен"
-    echo "Устанавливаю зависимости: python3-gi gir1.2-gtk-3.0 python3-requests python3-secretstorage python3-keyring libsecret-tools"
-    apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        python3-gi gir1.2-gtk-3.0 python3-requests python3-secretstorage python3-keyring libsecret-tools
-fi
-python3 - <<'PY' || fail "Не установлены Python GI/GTK 3"
-import gi
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
-PY
-python3 - <<'PY' || fail "Не установлен python3-requests"
-import requests
-PY
-
-step "Распаковка payload"
-LINE="$(awk '/^__PAYLOAD_BELOW__$/ {print NR+1; exit}' "$0")"
-[[ -n "$LINE" ]] || fail "Не найден payload"
-tail -n +"$LINE" "$0" | tar -xz -C "$TMP"
-APP_SRC="$TMP/opt/$APP_ID"
-[[ -f "$APP_SRC/gtk_port/updater1c_gtk.py" ]] || fail "Payload повреждён: нет GTK runtime"
-
-step "Резервирование предыдущего runtime"
-OLD_BACKUP=""
-if [[ -d "$INSTALL_DIR" ]]; then
-    OLD_BACKUP="${INSTALL_DIR}.backup-${STAMP}"
-    mv "$INSTALL_DIR" "$OLD_BACKUP"
-    echo "Старая программная копия сохранена: $OLD_BACKUP"
-fi
-
-step "Установка GTK runtime"
-install -d -m 0755 "$INSTALL_DIR"
-cp -a "$APP_SRC/." "$INSTALL_DIR/"
-find "$INSTALL_DIR" -type d -exec chmod 0755 {} +
-find "$INSTALL_DIR" -type f -exec chmod 0644 {} +
-chmod 0755 "$BIN_PATH" 2>/dev/null || true
-
-step "Миграция пользовательских данных"
-USER_CONFIG="$TARGET_HOME/.config/updater1c-linux"
-install -d -m 0700 -o "$TARGET_UID" -g "$TARGET_GID" "$USER_CONFIG"
-
-# Пользовательские настройки не удаляются. Старые копии из /opt переносятся
-# только при отсутствии файла у пользователя; существующие Secret Service
-# записи и keyring не трогаются.
-if [[ -n "$OLD_BACKUP" ]]; then
-    for name in config.json settings.json settings-gtk.json clusters.json dbms_profiles.json; do
-        if [[ -f "$OLD_BACKUP/$name" && ! -e "$USER_CONFIG/$name" ]]; then
-            install -o "$TARGET_UID" -g "$TARGET_GID" -m 0600 "$OLD_BACKUP/$name" "$USER_CONFIG/$name"
-            echo "Мигрирован файл настроек: $name"
-        fi
-    done
-    for name in backups releases downloads data; do
-        if [[ -e "$OLD_BACKUP/$name" && ! -e "$INSTALL_DIR/$name" ]]; then
-            cp -a "$OLD_BACKUP/$name" "$INSTALL_DIR/$name"
-            echo "Сохранён каталог runtime-данных: $name"
-        fi
-    done
-fi
-
-chown -R "$TARGET_UID:$TARGET_GID" "$USER_CONFIG"
-
-step "Установка launcher и канонического ярлыка"
-install -Dm755 "$TMP/usr/local/bin/updater1c-linux" "$BIN_PATH"
-install -Dm644 "$TMP/usr/share/applications/$DESKTOP_ID" "$DESKTOP_PATH"
-install -Dm644 "$TMP/usr/share/icons/hicolor/256x256/apps/updater1c-linux.png" \
-    /usr/share/icons/hicolor/256x256/apps/updater1c-linux.png
-
-for old in \
-    updater1c-linux.desktop \
-    updater1c-linux-gtk.desktop \
-    io.github.kerim1c.updater1clinux.desktop \
-    io.github.kerim1c.updater1clinux.gtk.desktop \
-    updater1c-gtk.desktop; do
-    [[ "$old" == "$DESKTOP_ID" ]] || rm -f "/usr/share/applications/$old"
-done
-rm -f /usr/local/bin/updater1c-gtk /usr/local/bin/updater1c-linux-gtk
-
-update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
-gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
-if command -v kbuildsycoca6 >/dev/null 2>&1; then
-    kbuildsycoca6 >/dev/null 2>&1 || true
-elif command -v kbuildsycoca5 >/dev/null 2>&1; then
-    kbuildsycoca5 >/dev/null 2>&1 || true
-fi
-
-step "Финальная проверка"
-[[ -x "$BIN_PATH" ]] || fail "Не установлен launcher: $BIN_PATH"
-[[ -f "$DESKTOP_PATH" ]] || fail "Не установлен desktop-файл: $DESKTOP_PATH"
-[[ "$(find /usr/share/applications -maxdepth 1 -type f -name '*.desktop' -printf '%f\n' | grep -E '^(updater1c|io\.github\.kerim)' | sort | wc -l)" -eq 1 ]] \
-  || fail "В системном каталоге остались дублирующие ярлыки Updater1C"
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
-  "$INSTALL_DIR/gtk_port/updater1c_gtk.py" \
-  "$INSTALL_DIR/core/onec_download_client.py" \
-  "$INSTALL_DIR/gtk_port/u1c_credentials_session.py" \
-  "$INSTALL_DIR/gtk_port/u1c_secret_service.py"
-
-echo
-echo "Установка завершена: $APP_NAME $(<"$INSTALL_DIR/VERSION")"
-echo "Канонический ярлык: $DESKTOP_PATH"
-echo "Лог установки: $LOG"
-[[ -n "$OLD_BACKUP" ]] && echo "Резервная копия runtime: $OLD_BACKUP"
-exit 0
+app = "opt/updater1c-linux/"
+desktop = "io.github.kerim.updater1clinux.desktop"
+payload = {}
+for path, (blob, mode) in source.items():
+    if re.fullmatch(r"(core|gtk_port)/[A-Za-z0-9_]+\.py", path):
+        payload[app+path] = blob, 0o644
+for name in ("VERSION", "README.md", notes):
+    payload[app+name] = read(name), 0o644
+for name in ("updater1c.png", "updater1c-linux.svg"):
+    payload[app+name] = read("assets/"+name), 0o644
+payload["usr/local/bin/updater1c-linux"] = read("packaging/linux/updater1c-linux"), 0o755
+payload["usr/share/applications/"+desktop] = read("packaging/linux/"+desktop), 0o644
+payload["usr/share/icons/hicolor/256x256/apps/updater1c-linux.png"] = read("assets/updater1c.png"), 0o644
+packed = make_archive(payload)
+digest = hashlib.sha256(packed).hexdigest()
+header = f'''#!/usr/bin/env bash
+set -eu
+exec /usr/bin/python3 -I -B - "$0" {digest} "$@" <<'INSTALL_PY'
+{read("packaging/linux/runtime_transaction.py").decode()}
+main()
+INSTALL_PY
 __PAYLOAD_BELOW__
-INSTALLER
-
-cat "$WORK/payload.tar.gz" >> "$OUT"
-chmod 0755 "$OUT"
-sha256sum "$OUT" > "$OUT.sha256"
-
-echo "[6/6] Готово: $OUT"
-echo "SHA256: $OUT.sha256"
+'''.encode()
+subprocess.run(["bash", "-n"], input=header, check=True)
+for name, data, mode in ((project+".run", header + packed, 0o755),
+                         (project+"-source.tar.gz", make_archive(source), 0o644)):
+    store(name, data, mode)
+    sha = hashlib.sha256(data).hexdigest()
+    store(name+".sha256", f"{sha}  {name}\n".encode())
+    print(sha, name)
+store(notes, read(notes))
+print("Commit", commit)
+PY

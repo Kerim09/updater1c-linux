@@ -4,8 +4,7 @@ set -Eeuo pipefail
 APP_ID="updater1c-linux"
 APP_NAME="Обновлятор 1C Linux"
 INSTALL_DIR="/opt/${APP_ID}"
-LOG="/tmp/${APP_ID}-uninstall-$(date +%Y%m%d_%H%M%S).log"
-DELETE_SETTINGS=1
+DELETE_SETTINGS=0
 YES=0
 
 while [ "$#" -gt 0 ]; do
@@ -25,7 +24,7 @@ ask_confirm() {
   else
     text="${text}\n\nНастройки пользователей будут сохранены."
   fi
-  text="${text}\n\nБазы 1С, резервные копии и отчеты в /mnt/DataStore не удаляются."
+  text="${text}\n\nБазы 1С, резервные копии и отчеты пользователя не удаляются."
 
   if command -v zenity >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
     zenity --question --title="Удаление ${APP_NAME}" --width=560 --text="$text"
@@ -93,11 +92,9 @@ if [ "$(id -u)" -ne 0 ]; then
   exec sudo /bin/bash "$0" --yes "$([ "$DELETE_SETTINGS" = "1" ] && echo --delete-settings || echo --keep-settings)"
 fi
 
-exec > >(tee -a "$LOG") 2>&1
 
 echo "=== Удаление ${APP_NAME} ==="
 echo "Дата: $(date)"
-echo "Лог: $LOG"
 echo "DELETE_SETTINGS=$DELETE_SETTINGS"
 
 echo
@@ -177,4 +174,3 @@ gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
 echo
 echo "Удаление завершено."
 echo "Базы 1С, резервные копии и отчеты не удалялись."
-echo "Лог: $LOG"

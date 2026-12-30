@@ -116,6 +116,9 @@ def _normalize_base_for_secret(base):
 
 def _stable_base_secret_id(base):
     kind, connect = _normalize_base_for_secret(base)
+    identity = base.get("_local_id") or base.get("_v8i_id")
+    if identity:
+        kind, connect = "profile", identity
     digest = hashlib.sha256(
         f"{kind}\0{connect}".encode("utf-8", errors="replace")
     ).hexdigest()
@@ -224,8 +227,13 @@ def _candidate_ids(window: Any, base: dict) -> list[str]:
         or ""
     ).strip()
 
-    if configured and configured not in result:
-        result.append(configured)
+    if configured and configured not in result and configured.startswith("base:"):
+        others = [b for b in getattr(window, "bases", []) if b.get("password_secret_id") == configured
+                  and b.get("_local_id") != base.get("_local_id")]
+        if not others:
+            result.append(configured)
+    if base.get("_local_id") or base.get("_v8i_id"):
+        return result
 
     try:
         generated = str(
@@ -259,20 +267,11 @@ def _lookup_base(
         if not value:
             continue
 
-        if secret_id != stable:
-            _secret_tool_store(
-                stable,
-                value,
-                f"Обновлятор 1С — {base.get('name') or 'база 1С'}",
-            )
+        # Reuse an unambiguous legacy reference. Reading a password must
+        # never create a second persistent copy or change the identifier.
+        cache[secret_id] = value
+        return secret_id, value
 
-        cache[stable] = value
-        base["password_secret_id"] = stable
-        base["password_saved"] = True
-        return stable, value
-
-    base["password_secret_id"] = stable
-    base["password_saved"] = False
     return stable, ""
 
 
@@ -283,7 +282,9 @@ def _store_base(
     base: dict,
     password: str,
 ) -> tuple[str, bool]:
-    secret_id = _stable_base_secret_id(base)
+    candidates = _candidate_ids(window, base)
+    configured = base.get("password_secret_id")
+    secret_id = configured if configured in candidates else _stable_base_secret_id(base)
 
     if not secret_id:
         return "", False
@@ -296,8 +297,9 @@ def _store_base(
         f"Обновлятор 1С — {base.get('name') or 'база 1С'}",
     )
 
-    base["password_secret_id"] = secret_id
-    base["password_saved"] = bool(stored)
+    if stored:
+        base["password_secret_id"] = secret_id
+        base["password_saved"] = True
 
     return secret_id, stored
 
@@ -342,8 +344,6 @@ def _lookup_its(window: Any) -> str:
     if value:
         window._its_password_runtime_cache = value
         window.settings["its_password_saved"] = True
-    else:
-        window.settings["its_password_saved"] = False
 
     return value
 
@@ -400,10 +400,13 @@ def install(main_window_class: Any) -> None:
         password = str(password or "")
         if not secret_id:
             return False
-        _base_cache(self)[secret_id] = password
-        if password:
-            return _secret_tool_store(secret_id, password, "Обновлятор 1С — пароль базы")
-        return _secret_tool_clear(secret_id) or _python_keyring_clear(secret_id)
+        cache = _base_cache(self)
+        if not password:
+            cache.pop(secret_id, None)
+            results = [_secret_tool_clear(secret_id), _python_keyring_clear(secret_id)]
+            return any(results)
+        cache[secret_id] = password
+        return _secret_tool_store(secret_id, password, "Обновлятор 1С — пароль базы")
 
     def get_base_password(self, base):
         base = base if isinstance(base, dict) else {}
@@ -433,19 +436,37 @@ def install(main_window_class: Any) -> None:
             return old_plain
         return ""
 
+    def clear_base_password(self, base):
+        # UPDATER1C_FIX_1_2_23_PASSWORD_CLEAR_ACTIVE
+        if not isinstance(base, dict):
+            return False
+        cache = _base_cache(self)
+        deleted = set()
+        for secret_id in set(_candidate_ids(self, base)):
+            cache.pop(secret_id, None)
+            if self.keyring_set_password(secret_id, ""):
+                deleted.add(secret_id)
+        if base.get("password_saved") and (not deleted or (
+                base.get("password_secret_id") and base["password_secret_id"] not in deleted)):
+            _log(self, "Хранилище не подтвердило удаление. Ссылка на запись сохранена.")
+            return False
+        for field in ("password", "pass", "pwd"):
+            base.pop(field, None)
+        base["password_saved"] = False
+        base["password_secret_id"] = ""
+        return True
+
     def set_base_password(self, base, password):
         base = base if isinstance(base, dict) else {}
         password = str(password or "")
 
-        if not password:
-            _secret_id, existing = _lookup_base(self, base)
-            base["password_saved"] = bool(existing)
-            return True
+        if password == "":
+            return self.clear_base_password(base)
 
         secret_id, stored = _store_base(self, base, password)
-        if secret_id:
+        if stored:
             base["password_secret_id"] = secret_id
-        base["password_saved"] = bool(stored)
+            base["password_saved"] = True
 
         for key in ("password", "pwd", "pass"):
             base.pop(key, None)
@@ -478,12 +499,15 @@ def install(main_window_class: Any) -> None:
         base["login"] = user
         base["username"] = user
 
-        if typed_password:
-            self.set_base_password(base, typed_password)
-        else:
-            self.get_base_password(base)
-
-        self.save_config_safe()
+        saved = True
+        if getattr(self, "_password_edited", False) or not silent:
+            if typed_password:
+                saved = self.set_base_password(base, typed_password)
+            else:
+                saved = self.clear_base_password(base)
+            self._password_edited = False
+        if not self.save_config_safe() or not saved:
+            return False
 
         if not silent:
             _log(
@@ -541,6 +565,7 @@ def install(main_window_class: Any) -> None:
             self.base_password.set_text(password)
         finally:
             self._loading_base_credentials = False
+            self._password_edited = False
             try:
                 self.update_base_action_sensitivity()
             except Exception:
@@ -614,52 +639,16 @@ def install(main_window_class: Any) -> None:
         _base_cache(self)
         self._its_password_runtime_cache = ""
 
-        def preload():
-            loaded = 0
-            missing = 0
-            for base in list(getattr(self, "bases", []) or []):
-                if not isinstance(base, dict):
-                    continue
-                referenced = bool(
-                    base.get("password_secret_id")
-                    or base.get("password_saved")
-                )
-                if self.get_base_password(base):
-                    loaded += 1
-                elif referenced:
-                    missing += 1
-
-            its_loaded = bool(self.get_its_password_for_update())
-
-            try:
-                self.config["bases"] = self.bases
-                self.config["settings"] = self.settings
-                self.save_config_safe()
-            except Exception:
-                pass
-
-            try:
-                self.on_base_selection_changed()
-            except Exception:
-                pass
-
-            _log(
-                self,
-                "Защищённое хранилище при запуске: "
-                f"коллекция {_persistent_collection_status()}; "
-                f"паролей баз загружено {loaded}; "
-                f"не прочитано {missing}; "
-                f"ИТС-пароль: {'загружен' if its_loaded else 'не задан'}.",
-            )
-            return False
-
-        GLib.idle_add(preload)
+        # Load credentials on demand. A locked store at startup does not
+        # imply that saved credentials were deleted.
+        self._password_edited = False
 
     main_window_class.__init__ = patched_init
     main_window_class.keyring_get_password = keyring_get_password
     main_window_class.keyring_set_password = keyring_set_password
     main_window_class.get_base_password = get_base_password
     main_window_class.set_base_password = set_base_password
+    main_window_class.clear_base_password = clear_base_password
     main_window_class.save_current_credentials_to_selected_base = (
         save_current_credentials_to_selected_base
     )
