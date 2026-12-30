@@ -81,6 +81,17 @@ class Portal(unittest.TestCase):
             fallback.assert_not_called()
             cli.assert_not_called()
 
+    def test_delete_both_storage_formats_without_new_wallet(self):
+        entries = [{"service": vault.SERVICE, key: "fixture"} for key in ("account", "username")]
+        def search(attrs):
+            if attrs not in entries:
+                return []
+            return [SimpleNamespace(is_locked=lambda: False, delete=lambda: entries.remove(attrs))]
+        collection = SimpleNamespace(search_items=search)
+        with patch.object(vault, "_collections", return_value=[collection]):
+            self.assertTrue(vault.clear("fixture"))
+            self.assertEqual([], entries)
+
     def test_changed_login_cannot_reuse_cached_store(self):
         w = SimpleNamespace(settings={"its_login": "new", "its_secret_login": "old"})
         with patch.object(credentials, "read_its_secret") as get:

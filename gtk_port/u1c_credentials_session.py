@@ -13,7 +13,8 @@ from typing import Any
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib
-from u1c_secret_service import clear as secret_clear
+from u1c_secret_service import clear_service as secret_clear
+from u1c_secret_service import clear_keyring as _python_keyring_clear
 from u1c_secret_service import lookup as secret_lookup
 from u1c_secret_service import persistent_collection as _shared_persistent_collection
 from u1c_secret_service import status as secret_service_status
@@ -180,21 +181,6 @@ def _python_keyring_store(account: str, password: str) -> bool:
         return (keyring.get_password(SERVICE, account) or "") == password
     except Exception:
         return False
-
-
-def _python_keyring_clear(account: str) -> bool:
-    changed = False
-    try:
-        import keyring
-    except Exception:
-        return False
-    for service in (SERVICE, "Обновлятор 1С", "updater1c"):
-        try:
-            keyring.delete_password(service, account)
-            changed = True
-        except Exception:
-            pass
-    return changed
 
 
 def _legacy_its_lookup() -> str:
@@ -384,7 +370,8 @@ def install(main_window_class: Any) -> None:
         cache = _base_cache(self)
         if not password:
             cache.pop(secret_id, None)
-            return _secret_tool_clear(secret_id)
+            results = [_secret_tool_clear(secret_id), _python_keyring_clear(secret_id)]
+            return any(results)
         cache[secret_id] = password
         return _secret_tool_store(secret_id, password, "Обновлятор 1С — пароль базы")
 
