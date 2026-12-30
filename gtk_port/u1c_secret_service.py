@@ -90,6 +90,7 @@ def _attribute_sets(account: str, attributes=None, legacy_attributes: Iterable[d
         attributes or {"service": SERVICE, "account": account},
         {"service": SERVICE, "account": account},
         *legacy_attributes,
+        *({"service": service, "account": account} for service in LEGACY_SERVICES[1:]),
     ):
         normalized = {str(k): str(v) for k, v in dict(item).items()}
         if normalized and normalized not in result:
@@ -97,11 +98,14 @@ def _attribute_sets(account: str, attributes=None, legacy_attributes: Iterable[d
     return result
 
 
-def _secretstorage_lookup(attribute_sets) -> str:
+def _secretstorage_lookup(attribute_sets) -> str | None:
+    """Пустая строка — служба доступна, None — нужен резервный механизм."""
     try:
         collections = _collections()
     except Exception:
-        return ""
+        return None
+    if not collections:
+        return None
     # После смены рабочего стола запись может остаться в другой коллекции.
     for collection in collections:
         if not _unlock(collection):
@@ -165,7 +169,10 @@ def lookup(account: str, attributes=None, legacy_attributes: Iterable[dict] = ()
     if not account:
         return ""
     sets = _attribute_sets(account, attributes, legacy_attributes)
-    value = _secretstorage_lookup(sets) or _keyring_lookup(account)
+    value = _secretstorage_lookup(sets)
+    if value is not None:
+        return value
+    value = _keyring_lookup(account)
     if not value:
         for attrs in sets:
             result = _cli(["lookup", *_cli_attrs(attrs)])
@@ -181,12 +188,17 @@ def store(account: str, password: str, label: str, attributes=None, verify: bool
         return False
     attrs = _attribute_sets(account, attributes)[0]
     try:
-        collection = persistent_collection()
-        collection.create_item(str(label or "Обновлятор 1С Linux"), attrs, password, replace=True)
-        if not verify or _secretstorage_lookup([attrs]) == password:
-            return True
+        active = bool(_collections())
     except Exception:
-        pass
+        active = False
+    if active:
+        try:
+            collection = persistent_collection()
+            collection.create_item(str(label or "Обновлятор 1С Linux"), attrs, password, replace=True)
+            return not verify or _secretstorage_lookup([attrs]) == password
+        except Exception:
+            # Закрытая коллекция не разрешает запись в другой провайдер.
+            return False
     try:
         import keyring
         keyring.set_password(SERVICE, account, password)
@@ -206,18 +218,25 @@ def clear(account: str, attributes=None, legacy_attributes: Iterable[dict] = ())
     changed = False
     sets = _attribute_sets(account, attributes, legacy_attributes)
     try:
-        for collection in _collections():
-            if not _unlock(collection):
-                continue
+        collections = _collections()
+    except Exception:
+        collections = []
+    if collections:
+        # Тот же провайдер может быть доступен через несколько библиотек.
+        # Повторное удаление через keyring могло открыть мастер создания кошелька.
+        failed = False
+        for collection in collections:
             for attrs in sets:
-                for item in collection.search_items(attrs):
-                    try:
+                try:
+                    for item in collection.search_items(attrs):
+                        if item.is_locked() and not _unlock(item):
+                            failed = True
+                            continue
                         item.delete()
                         changed = True
-                    except Exception:
-                        pass
-    except Exception:
-        pass
+                except Exception:
+                    failed = True
+        return changed and not failed
     try:
         import keyring
         for service in LEGACY_SERVICES:

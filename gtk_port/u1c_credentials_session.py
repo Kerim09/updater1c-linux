@@ -384,8 +384,7 @@ def install(main_window_class: Any) -> None:
         cache = _base_cache(self)
         if not password:
             cache.pop(secret_id, None)
-            results = [_secret_tool_clear(secret_id), _python_keyring_clear(secret_id)]
-            return any(results)
+            return _secret_tool_clear(secret_id)
         cache[secret_id] = password
         return _secret_tool_store(secret_id, password, "Обновлятор 1С — пароль базы")
 

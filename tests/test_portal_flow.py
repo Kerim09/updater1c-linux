@@ -71,6 +71,29 @@ class Portal(unittest.TestCase):
         with patch.object(credentials, "_secret_tool_lookup", return_value="\ufffd"):
             self.assertEqual("", credentials.read_its_secret())
 
+    def test_existing_provider_does_not_open_second_wallet(self):
+        collection = SimpleNamespace(is_locked=lambda: False, search_items=lambda attrs: [])
+        with patch.object(vault, "_collections", return_value=[collection]), \
+                patch.object(vault, "_keyring_lookup") as fallback, patch.object(vault, "_cli") as cli, \
+                patch.dict(sys.modules, {"keyring": SimpleNamespace(delete_password=fallback)}):
+            self.assertEqual("", vault.lookup("fixture"))
+            self.assertFalse(vault.clear("fixture"))
+            fallback.assert_not_called()
+            cli.assert_not_called()
+
+    def test_changed_login_cannot_reuse_cached_store(self):
+        w = SimpleNamespace(settings={"its_login": "new", "its_secret_login": "old"})
+        with patch.object(credentials, "read_its_secret") as get:
+            self.assertEqual("", credentials._lookup_its(w))
+            get.assert_not_called()
+
+    def test_locked_store_never_writes_elsewhere(self):
+        locked = SimpleNamespace(is_locked=lambda: True, unlock=lambda: None)
+        with patch.object(vault, "_collections", return_value=[locked]), \
+                patch.object(vault, "_cli") as cli:
+            self.assertFalse(vault.store("fixture", "MARKER", "тест"))
+            cli.assert_not_called()
+
     def test_sso_and_file_service(self):
         base = self.c.BASE_URL
         def form(host):
