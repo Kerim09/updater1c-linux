@@ -451,7 +451,8 @@ def _current_base_from_tree(tree) -> dict:
         row = dict(win.selected_base_config())
         if row:
             row.update(path=row["connect"], type=row["kind"], platform=row.get("platform_version", ""),
-                       _settings={"platform_root": win.settings.get("platform_root", "")})
+                       _settings={key: win.settings[key] for key in ("platform_root", "platform_roots")
+                                  if key in win.settings})
         return row
     return _extract_base_from_values(_tree_row_values(tree))
 
@@ -914,7 +915,7 @@ def _find_1c_exe(base: dict) -> str:
     record = dict(base)
     record.setdefault("kind", base.get("type") or "file")
     record.setdefault("connect", base.get("path") or "")
-    return _G["select_platform_exe_for_base"](record, base.get("_settings", {}), "DESIGNER")
+    return _G["require_platform_exe"](record, base.get("_settings", {}), "DESIGNER")
 
 
 def _with_xvfb(cmd: list[str]) -> list[str]:
@@ -1021,8 +1022,6 @@ def _backup_file_zip(base: dict, out_dir: Path) -> Path:
 
 def _backup_dt(base: dict, out_dir: Path, user: str, password: str) -> Path:
     onec = _find_1c_exe(base)
-    if not onec:
-        raise RuntimeError("Не найден исполняемый файл 1С 1cv8")
 
     out_file = _output_file(out_dir, base, "dt")
     log_file = out_file.with_suffix(".log")
@@ -1030,7 +1029,7 @@ def _backup_dt(base: dict, out_dir: Path, user: str, password: str) -> Path:
     base_type = (base.get("type") or "").lower()
     base_path = base.get("path") or ""
 
-    cmd = [onec, "DESIGNER"]
+    cmd = [onec, "DESIGNER", *_G["DIRECT_CLIENT_FLAGS"]]
 
     if base_type == "file" or base_path.startswith("/"):
         cmd.append("/F" + base_path)

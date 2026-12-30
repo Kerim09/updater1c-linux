@@ -112,7 +112,15 @@ if i == 10:
         with patch.object(w, 'build_1c_launch_args', return_value=args) as build, \
                 patch('subprocess.Popen') as launch:
             action()
-            build.assert_called_once_with(expected)
+            # Подбор компонентов перенесён в поток, создание процесса осталось в GTK.
+            import time
+            limit = time.monotonic() + 4
+            while w._pending_launches and time.monotonic() < limit:
+                flush()
+                time.sleep(0.01)
+            build.assert_called_once()
+            assert build.call_args.args == (expected,)
+            assert build.call_args.kwargs['record']['connect']
             launch.assert_called_once()
             assert launch.call_args.args[0] == args
     for label, mode in [('Запустить', 'ENTERPRISE'), ('Конфигуратор', 'DESIGNER')]:

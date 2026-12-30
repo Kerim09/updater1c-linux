@@ -526,7 +526,7 @@ def _find_1c_exe(base: dict) -> str:
     record = dict(base)
     record.setdefault("kind", base.get("type") or "file")
     record.setdefault("connect", base.get("path") or "")
-    return _G["select_platform_exe_for_base"](record, base.get("_settings", {}), "DESIGNER")
+    return _G["require_platform_exe"](record, base.get("_settings", {}), "DESIGNER")
 
 
 def _settings_backup_root() -> Path:
@@ -840,8 +840,6 @@ def _reports_dir() -> Path:
 
 def _restore_dt(mod, base: dict, archive_path: Path, user: str, password: str):
     onec = _find_1c_exe(base)
-    if not onec:
-        raise RuntimeError("Не найден исполняемый файл 1С 1cv8")
 
     base_type = str(base.get("type") or "").lower()
     base_path = str(base.get("path") or "").strip()
@@ -857,7 +855,7 @@ def _restore_dt(mod, base: dict, archive_path: Path, user: str, password: str):
 
     log_file = reports_dir / f"{_safe_name(base.get('name'), 'base')}_RestoreIB_{_stamp()}.log"
 
-    cmd = [onec, "DESIGNER"]
+    cmd = [onec, "DESIGNER", *_G["DIRECT_CLIENT_FLAGS"]]
 
     low = base_path.lower()
 

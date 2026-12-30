@@ -1,6 +1,6 @@
 Обновлятор 1С Linux
-Текущий релиз: 1.2.25
-Статус RELEASE
+Текущий релиз: 1.2.26-test.1
+Статус TEST
 
 Файлы исходного архива
 .gitattributes
@@ -36,6 +36,7 @@ RELEASE_NOTES_v1.2.24-test.1.md
 RELEASE_NOTES_v1.2.24-test.2.md
 RELEASE_NOTES_v1.2.24.md
 RELEASE_NOTES_v1.2.25.md
+RELEASE_NOTES_v1.2.26-test.1.md
 VERSION
 assets/updater1c-linux.svg
 assets/updater1c.png
@@ -43,6 +44,7 @@ core/__init__.py
 core/bases.py
 core/diagnostics.py
 core/onec_download_client.py
+core/onec_platforms.py
 core/onec_products.py
 core/onec_releases_client.py
 core/runtime.py

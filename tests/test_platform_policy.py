@@ -33,12 +33,26 @@ class PlatformPolicy(unittest.TestCase):
         self.settings = {"platform_root": str(self.root)}
         self.file = {"kind": "file", "connect": str(self.root / "Моя база")}
 
-    def add(self, version, binary="1cv8"):
-        path = self.root / "x86_64" / version / binary
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("#!/bin/sh\nexit 1\n")
+    def component(self, path):
+        # Скрипт с правом исполнения не доказывает комплектность. Используем
+        # маленький штатный ELF с меткой сборки и реальный системный загрузчик.
+        path.write_bytes(Path("/usr/bin/true").read_bytes() +
+                         b"\0" + path.parent.name.encode() + b"\0")
         path.chmod(0o700)
-        return str(path)
+        return path
+
+    def add(self, version, binary="1cv8", *, local=False, root=None):
+        path = (root or self.root) / "x86_64" / version / binary
+        path.parent.mkdir(parents=True, exist_ok=True)
+        components = {
+            "1cv8": "frntend mngcore dsgncmd dsgnfrm config mngdsgn",
+            "1cv8c": "mngcln mngcore",
+        }.get(binary, "")
+        if local or binary == "1cv8":
+            components += " vrsbase backend filedb rclient mngbase"
+        for module in components.split():
+            self.component(path.with_name(module + ".so"))
+        return str(self.component(path))
 
     def choose(self, rule="8.*", mode="ENTERPRISE", **fields):
         base = dict(self.file, platform_version=rule, **fields)
@@ -72,12 +86,15 @@ class PlatformPolicy(unittest.TestCase):
         thin = self.add("8.5.1.1644", "1cv8c")
         for rule in ("8.5.*", "8.5.1.1644"):
             with self.subTest(rule=rule):
-                self.assertEqual(self.choose(rule, client_mode="thin"), thin)
+                # Тонкий сетевой клиент без файловых компонентов здесь неприменим.
+                self.assertFalse(self.choose(rule, client_mode="thin"))
+                self.assertEqual(self.choose(rule, kind="server", connect="test\\demo",
+                                             client_mode="thin"), thin)
                 self.assertFalse(self.choose(rule))
                 self.assertFalse(self.choose(rule, client_mode="thick"))
 
     def test_explicit_mode_must_not_silently_change(self):
-        thin = self.add("8.3.27.2214", "1cv8c")
+        thin = self.add("8.3.27.2214", "1cv8c", local=True)
         full = self.add("8.5.1.1529")
         self.assertEqual(self.choose(client_mode="thick"), full)
         self.assertEqual(self.choose(client_mode="thin"), thin)
@@ -122,7 +139,7 @@ class PlatformPolicy(unittest.TestCase):
     def test_missing_shared_library_makes_a_newer_client_unusable(self):
         older = self.add("8.3.27.2214")
         newer = self.root / "x86_64" / "8.5.1.1644" / "1cv8"
-        newer.parent.mkdir()
+        self.add("8.5.1.1644")
         library = self.root / "libu1c_fixture_missing.so"
         env = dict(os.environ, TMPDIR=str(self.root))
         subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
@@ -131,6 +148,8 @@ class PlatformPolicy(unittest.TestCase):
                         "-Wl,-rpath,$ORIGIN/../..", "-o", newer],
                        input=b"int fixture(void); int main(void){return fixture();}",
                        check=True, env=env)
+        with newer.open("ab") as stream:
+            stream.write(b"\x008.5.1.1644\x00")
         self.assertEqual(self.choose(), str(newer))
         library.unlink()
         self.assertEqual(self.choose(), older)
@@ -155,8 +174,137 @@ class PlatformPolicy(unittest.TestCase):
         )
         main = self.gtk.MainWindow
         window.resolve_1c_executable = main.resolve_1c_executable.__get__(window)
-        expected = [full, "ENTERPRISE", "/F" + base["connect"]]
+        expected = [full, "ENTERPRISE", "/F" + base["connect"],
+                    "/AppAutoCheckVersion-", "/AppAutoInstallLastVersion-"]
         with self.subTest(entry="GTK"):
             self.assertEqual(main.build_1c_launch_args(window), expected)
         with self.subTest(entry="batch"):
             self.assertEqual(self.gtk.build_1c_args(base, self.settings, "ENTERPRISE"), expected)
+
+    def test_file_thin_and_designer_use_older_complete_installation(self):
+        full = self.add("8.3.27.2214")
+        local = self.add("8.3.27.2214", "1cv8c")
+        remote = self.add("8.3.27.2490", "1cv8c")
+        newer = self.add("8.5.1.1529", "1cv8c")
+        server = dict(kind="server", connect="test\\demo", client_mode="thin", App="ThinClient")
+        for mask in ("8.3.*", "8.3.27.*", "8.*"):
+            self.assertEqual(self.choose(mask), full)
+            self.assertEqual(self.choose(mask, client_mode="thin", platform_path=newer), local)
+            self.assertEqual(self.choose(mask, "DESIGNER", client_mode="thin"), full)
+            self.assertEqual(self.choose(mask, "DESIGNER", **server), full)
+        self.assertEqual(self.choose("8.3.*", **server), remote)
+        self.assertEqual(self.choose(**server), newer)
+        self.assertFalse(self.choose(mode="DESIGNER", server_version="8.3.27.2490", **server))
+        self.assertFalse(self.choose(min_platform_version="8.5.1.100"))
+        self.assertFalse(self.choose(max_platform_version="8.3.27.2213"))
+        self.assertFalse(self.choose(supports_thick=False))
+
+    def test_exact_thin_cannot_launch_local_or_designer_and_no_process(self):
+        thin = self.add("8.3.27.2490", "1cv8c")
+        self.assertFalse(self.choose())
+        self.assertFalse(self.choose(mode="DESIGNER"))
+        self.add("8.3.27.2214")
+        for client in ("auto", "thin"):
+            for mode in ("ENTERPRISE", "DESIGNER"):
+                base = dict(self.file, platform_version="8.3.27.2490", client_mode=client,
+                            platform_exe=thin)
+                with self.assertRaisesRegex(RuntimeError, "8.3.27.2490.*тонкий клиент"):
+                    self.gtk.build_1c_args(base, self.settings, mode)
+                win = SimpleNamespace(settings=self.settings, _append_log_safe=lambda *_: None)
+                with self.assertRaises(RuntimeError):
+                    self.gtk.MainWindow.find_1c_executable_for_create(win, base)
+
+    def test_same_version_in_two_roots_never_combines_components(self):
+        other = self.root / "mirror"
+        self.settings["platform_roots"] = [str(other)]
+        build = "8.3.27.2214"
+        first = Path(self.add(build))
+        second = Path(self.add(build, root=other))
+        first.with_name("vrsbase.so").unlink()
+        self.assertEqual(self.choose(build, platform_path=str(first)), str(second))
+        second.with_name("filedb.so").unlink()
+        self.assertFalse(self.choose())
+        self.assertFalse(self.gtk.find_platforms(self.settings))
+
+    def test_cache_rechecks_components_versions_links_and_permissions(self):
+        from core.onec_platforms import inspect_installation, refresh
+        old = self.add("8.3.27.2214")
+        full = self.add("8.5.1.1529")
+        thin = self.add("8.5.1.1529", "1cv8c")
+        folder = Path(full).parent
+        self.assertEqual(self.choose(), full)
+        self.assertEqual(self.choose(mode="DESIGNER"), full)
+        self.assertEqual(self.choose(client_mode="thin"), thin)
+        for name in ("frntend.so", "vrsbase.so", "backend.so", "filedb.so", "config.so"):
+            with self.subTest(module=name):
+                file = folder / name
+                file.unlink()
+                self.assertEqual(self.choose(mode="DESIGNER"), old)
+                self.assertEqual(self.choose(), full if name == "config.so" else old)
+                self.assertEqual(self.choose(kind="server", connect="host\\db"), thin)
+                self.assertEqual(inspect_installation(folder).maintenance.state, "INCOMPLETE")
+                self.component(file)
+                self.assertEqual(self.choose(mode="DESIGNER"), full)
+        f = folder / "vrsbase.so"
+        f.unlink()
+        f.symlink_to(Path(old).with_name(f.name))
+        self.assertEqual(self.choose(), old)
+        self.assertEqual(inspect_installation(folder).full.state, "BROKEN")
+        f.unlink()
+        f.write_bytes(Path(old).read_bytes())
+        self.assertEqual(inspect_installation(folder).full.state, "UNKNOWN")
+        self.component(f)
+        self.assertEqual(self.choose(), full)
+        Path(full).chmod(0o600)
+        self.assertEqual(self.choose(), old)
+        refresh()
+        self.assertEqual(self.choose(), old)
+
+    def test_foreign_elf_scripts_and_empty_folders(self):
+        path = Path(self.add("8.5.1.1529"))
+        (path.parent.parent / "8.5.1.2000").mkdir()
+        elf = bytearray(path.read_bytes())
+        elf[18:20] = b"\xff\xff"
+        path.write_bytes(elf)
+        self.assertFalse(self.choose())
+        path.write_text("#!/bin/sh\nexit 0\n")
+        self.assertFalse(self.gtk.find_platform_version_dirs(self.settings))
+        self.assertFalse(self.gtk.platform_candidate_versions("8.*", self.settings))
+
+    def test_diagnostics_and_startup_options(self):
+        exe = self.add("8.3.27.2214")
+        self.add("8.5.1.1644", "1cv8c")
+        messages = []
+        base = dict(self.file, platform_version="8.*", launch_parameters="/Lru /AppAutoCheckVersion-")
+        cmd = self.gtk.build_1c_args(base, self.settings, "ENTERPRISE", messages.append)
+        self.assertEqual(cmd[0], exe)
+        self.assertEqual(cmd.count("/AppAutoCheckVersion-"), 1)
+        self.assertIn("/Lru", cmd)
+        self.assertIn("8.5.1.1644", messages[0])
+        self.assertNotIn(base["connect"], messages[0])
+        for option in ("/AppAutoCheckMode", "/AppAutoCheckVersion+", "/AppAutoInstallLastVersion+",
+                       "/Version 8.5", "/V8.5", "/AppArch x86", "/Sother", "/F/test", "/WS http://test"):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                self.gtk.build_1c_args(dict(base, launch_parameters=option), self.settings, "DESIGNER")
+
+    @unittest.skipUnless(shutil.which("cc"), "Нужен компилятор для зависимости модуля")
+    def test_missing_dependency_of_dynamically_loaded_library(self):
+        old = self.add("8.3.27.2214")
+        full = self.add("8.5.1.1529")
+        module = Path(full).with_name("vrsbase.so")
+        dependency = module.with_name("libfixture_private.so")
+        env = dict(os.environ, TMPDIR=str(self.root))
+        for path, code, flags in (
+            (dependency, b"int fixture(void){return 1;}", []),
+            (module, b'int fixture(void); int check(void){return fixture();}'
+                     b' const char version[]="8.5.1.1529";',
+             ["-L", module.parent, "-lfixture_private", "-Wl,-rpath,$ORIGIN"]),
+        ):
+            subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", *flags, "-o", path],
+                           input=code, check=True, env=env)
+        self.assertEqual(self.choose(), full)
+        dependency.unlink()
+        self.assertEqual(self.choose(), old)
+        with self.assertRaisesRegex(RuntimeError, "vrsbase.so"):
+            self.gtk.build_1c_args(dict(self.file, platform_version="8.5.1.1529"),
+                                   self.settings, "ENTERPRISE")

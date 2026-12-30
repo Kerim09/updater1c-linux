@@ -292,7 +292,12 @@ def platform_search_roots(settings=None):
     import platform
     machine = platform.machine().lower()
     arch = {"x86_64": ("x86_64", "i386"), "aarch64": ("aarch64", "arm64")}.get(machine, (machine,))
-    return [root / name for name in arch] + [root]
+    roots = [root]
+    extra = (settings or {}).get("platform_roots", ())
+    if isinstance(extra, (list, tuple)):
+        roots.extend(Path(r).expanduser() for r in extra if r and Path(r).is_absolute())
+    return list(dict.fromkeys(path for root in roots for path in
+                              [*(root / name for name in arch), root]))
 
 
 def version_key(version: str):
@@ -309,56 +314,40 @@ def _u1c_platform_version_name(value):
     )
 
 
-def find_platform_version_dirs(settings=None):
+def _platform_directories(settings=None):
+    # Одинаковые номера в разных каталогах могут иметь разную комплектность.
     found = {}
-
-    def add_version_dir(version_dir):
-        try:
-            version_dir = Path(version_dir)
-            version = version_dir.name
-
-            if not version_dir.is_dir():
-                return
-            if not _u1c_platform_version_name(version):
-                return
-            if not any(
-                (version_dir / name).is_file()
-                for name in ("1cv8", "1cv8c", "1cv8s")
-            ):
-                return
-
-            found.setdefault(version, version_dir)
-        except Exception:
-            return
-
     for root in platform_search_roots(settings):
         try:
-            if not root.exists() or not root.is_dir():
+            candidates = [root] if _u1c_platform_version_name(root.name) else list(root.iterdir())
+        except OSError:
+            continue
+        for directory in candidates:
+            if not _u1c_platform_version_name(directory.name):
                 continue
+            try:
+                if any((directory / name).is_file() or (directory / name).is_symlink()
+                       for name in ("1cv8", "1cv8c", "1cv8s")):
+                    found.setdefault(directory, None)
+            except OSError:
+                continue
+    return sorted(found, key=lambda d: version_key(d.name), reverse=True)
 
-            add_version_dir(root)
-            for child in root.iterdir():
-                add_version_dir(child)
-        except Exception:
-            pass
 
-    return dict(
-        sorted(
-            found.items(),
-            key=lambda item: version_key(item[0]),
-            reverse=True,
-        )
-    )
+def find_platform_version_dirs(settings=None):
+    return {version: Path(path).parent for version, path in find_platforms(settings).items()}
 
 
 def find_platforms(settings=None):
     result = {}
-    for version, version_dir in find_platform_version_dirs(settings).items():
-        for exe_name in ("1cv8", "1cv8c"):
-            exe = version_dir / exe_name
-            if exe.is_file() and os.access(exe, os.X_OK):
-                result[version] = str(exe)
-                break
+    for directory in _platform_directories(settings):
+        info = _inspect_platform(directory)
+        if info.full.available:
+            result.setdefault(info.version, str(directory / "1cv8"))
+            if Path(result[info.version]).name == "1cv8c":
+                result[info.version] = str(directory / "1cv8")
+        elif info.thin.available:
+            result.setdefault(info.version, str(directory / "1cv8c"))
     return result
 
 
@@ -381,76 +370,69 @@ def platform_rule_matches(rule, version):
     return version == rule
 
 
-def _usable_client(exe):
-    """Check executability and dependencies without running the client."""
-    if not exe.is_file() or not os.access(exe, os.X_OK):
-        return False
-    try:
-        if exe.is_symlink() and exe.resolve().parent != exe.parent.resolve():
-            return False
-        with exe.open("rb") as stream:
-            header = stream.read(20)
-        if not header.startswith(b"\x7fELF"):
-            return header.startswith(b"#!")
-        machine = int.from_bytes(header[18:20], "little")
-        loader = {62: "/lib64/ld-linux-x86-64.so.2", 3: "/lib/ld-linux.so.2",
-                  183: "/lib/ld-linux-aarch64.so.1"}.get(machine)
-        if not loader:
-            return False
-        result = subprocess.run([loader, "--list", str(exe)], timeout=3,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return result.returncode == 0
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        return False
+def _inspect_platform(directory):
+    from core.onec_platforms import inspect_installation
+    return inspect_installation(directory)
 
 
-def platform_candidate_versions(rule, settings=None, executable_names=()):
-    version_dirs = find_platform_version_dirs(settings)
-    executable_names = tuple(executable_names or ())
-    result = []
+def _usable_client(exe, kind="server", mode="ENTERPRISE"):
+    exe = Path(exe)
+    return _inspect_platform(exe.parent).for_operation(exe.name, kind, mode).available
 
-    for version, version_dir in version_dirs.items():
+
+def _platform_candidates(rule, settings, executable_names, *, kind="server", mode="ENTERPRISE",
+                         server_version="", minimum="", maximum="", paths=(), diagnostics=None):
+    if not executable_names:
+        executable_names = ("1cv8",) if kind == "file" or mode == "DESIGNER" else ("1cv8", "1cv8c")
+    names = tuple(executable_names)
+    # Сохранённый путь может уточнять каталог точной версии, но не сужать маску.
+    pinned = []
+    for raw in paths:
+        path = Path(str(raw or ""))
+        if path.is_absolute() and path.name in names and path.parent.name == rule:
+            pinned.append(path.parent)
+    skipped = []
+    for directory in dict.fromkeys(pinned + _platform_directories(settings)):
+        version = directory.name
         if not platform_rule_matches(rule, version):
             continue
-
-        if executable_names and not any(
-            _usable_client(version_dir / name)
-            for name in executable_names
-        ):
+        if ((server_version and not platform_rule_matches(server_version, version))
+                or (minimum and version_key(version) < version_key(minimum))
+                or (maximum and version_key(version) > version_key(maximum))):
+            skipped.append(version + " — ограничение совместимости")
             continue
-
-        result.append(version)
-
-    result.sort(key=version_key, reverse=True)
-    return result
-
-
-def resolve_platform_version(rule, settings=None, executable_names=()):
-    matches = platform_candidate_versions(
-        rule,
-        settings=settings,
-        executable_names=executable_names,
-    )
-    return matches[0] if matches else ""
-
-
-def resolve_platform_executable(rule, settings=None, executable_names=(), *,
-                                server_version="", minimum="", maximum=""):
-    names = executable_names or ("1cv8", "1cv8c")
-    for version, directory in find_platform_version_dirs(settings).items():
-        if not platform_rule_matches(rule, version):
-            continue
-        if server_version and not platform_rule_matches(server_version, version):
-            continue
-        if minimum and version_key(version) < version_key(minimum):
-            continue
-        if maximum and version_key(version) > version_key(maximum):
-            continue
+        info = _inspect_platform(directory)
+        reasons = []
         for name in names:
-            exe = directory / name
-            if _usable_client(exe):
-                return str(exe)
-    return ""
+            check = info.for_operation(name, kind, mode)
+            if check.available:
+                if skipped and diagnostics is not None:
+                    diagnostics.append("Выбрана версия " + version + ". Пропущены " + ", ".join(skipped))
+                yield directory / name
+                break
+            reasons.append(check.reason)
+        else:
+            reason = ", ".join(dict.fromkeys(reasons))
+            if info.thin.available and info.full.state == "UNAVAILABLE":
+                reason = "только тонкий клиент, " + reason
+            skipped.append(version + " — " + reason)
+    if diagnostics is not None:
+        diagnostics.extend(skipped)
+
+
+def platform_candidate_versions(rule, settings=None, executable_names=(), **requirements):
+    matches = _platform_candidates(rule, settings, executable_names, **requirements)
+    return list(dict.fromkeys(path.parent.name for path in matches))
+
+
+def resolve_platform_version(rule, settings=None, executable_names=(), **requirements):
+    exe = resolve_platform_executable(rule, settings, executable_names, **requirements)
+    return Path(exe).parent.name if exe else ""
+
+
+def resolve_platform_executable(rule, settings=None, executable_names=(), **requirements):
+    candidates = _platform_candidates(rule, settings, executable_names, **requirements)
+    return str(next(candidates, ""))
 
 
 def find_1cestart(configured="", settings=None):
@@ -473,7 +455,7 @@ def find_1cestart(configured="", settings=None):
     return ""
 
 
-def select_platform_exe_for_base(base: dict, settings: dict, mode: str):
+def _client_requirements(base, mode):
     base = base or {}
     kind, _ = normalize_base_kind_and_connect(base)
     rule = str(base.get("platform_version", base.get("platform", "")) or "8.*").strip()
@@ -481,9 +463,7 @@ def select_platform_exe_for_base(base: dict, settings: dict, mode: str):
     thick = client in ("thick", "thickclient", "толстый", "толстый клиент")
     thin = client in ("thin", "thinclient", "тонкий", "тонкий клиент")
     if mode.upper() == "DESIGNER":
-        if kind == "web":
-            return ""
-        names = ("1cv8",)
+        names = () if kind == "web" else ("1cv8",)
     elif kind == "web":
         names = () if thick else ("1cv8c",)
     elif thick or (not thin and kind == "file"):
@@ -493,39 +473,58 @@ def select_platform_exe_for_base(base: dict, settings: dict, mode: str):
     if mode.upper() != "DESIGNER":
         names = tuple(name for name in names if base.get(
             "supports_thin" if name == "1cv8c" else "supports_thick", True))
+    return rule, names, dict(
+        kind=kind, mode=mode.upper(),
+        server_version=base.get("server_version", "") if kind == "server" else "",
+        minimum=base.get("min_platform_version") or base.get("required_platform_version"),
+        maximum=base.get("max_platform_version"),
+        paths=(base.get("platform_path"), base.get("platform_exe")),
+    )
+
+
+def select_platform_exe_for_base(base: dict, settings: dict, mode: str, diagnostics=None):
+    rule, names, requirements = _client_requirements(base, mode)
     if not names:
         return ""
-    server = base.get("server_version", "") if kind == "server" else ""
-    minimum = base.get("min_platform_version") or base.get("required_platform_version")
-    maximum = base.get("max_platform_version")
-    # Explicit binary paths only pin an exact build. A cached resolved path
-    # must not turn a wildcard into a fixed version.
-    for field in ("platform_path", "platform_exe"):
-        candidate = Path(str(base.get(field) or "")).expanduser()
-        if (candidate.is_absolute() and candidate.name in names and candidate.parent.name == rule
-                and (not server or platform_rule_matches(server, rule))
-                and (not minimum or version_key(rule) >= version_key(minimum))
-                and (not maximum or version_key(rule) <= version_key(maximum))
-                and _usable_client(candidate)):
-            return str(candidate)
-    return resolve_platform_executable(rule, settings, names, server_version=server,
-                                       minimum=minimum, maximum=maximum)
+    return resolve_platform_executable(rule, settings, names, diagnostics=diagnostics, **requirements)
+
+
+def require_platform_exe(base, settings, mode, log=None):
+    diagnostics = []
+    exe = select_platform_exe_for_base(base, settings, mode, diagnostics)
+    if exe:
+        if log and diagnostics:
+            log(diagnostics[0])
+        return exe
+    rule, names, requirements = _client_requirements(base, mode)
+    if not names:
+        raise RuntimeError("Режим клиента не подходит для этого подключения или операции.")
+    if mode.upper() == "DESIGNER":
+        required = "Для Конфигуратора нужна полная установка с компонентами разработки"
+    elif requirements["kind"] == "file":
+        required = ("Для тонкого клиента нужны компоненты файлового режима"
+                    if names == ("1cv8c",) else "Для файловой базы нужен полный клиент")
+    else:
+        required = "Нет совместимого клиента для подключения"
+    details = ". ".join(diagnostics[:4])
+    if not details:
+        found = dict.fromkeys(p.name for p in _platform_directories(settings))
+        details = "Обнаружены версии " + (", ".join(found) or "нет")
+    raise RuntimeError(f"{required} (правило {rule}). {details}. "
+                       "Установите нужные компоненты или выберите другую совместимую версию.")
+
+
+DIRECT_CLIENT_FLAGS = ("/AppAutoCheckVersion-", "/AppAutoInstallLastVersion-")
 
 
 def client_mode_from_caption(caption):
     return {"Толстый клиент": "thick", "Тонкий клиент": "thin"}.get(caption, "auto")
 
 
-def build_1c_args(base: dict, settings: dict, mode: str):
+def build_1c_args(base: dict, settings: dict, mode: str, log=None):
     mode = mode.upper()
-    exe = select_platform_exe_for_base(base, settings, mode)
     kind, connect = normalize_base_kind_and_connect(base)
-    if not exe:
-        found = ", ".join(find_platform_version_dirs(settings)) or "нет"
-        required = base.get("platform_version") or "8.*"
-        client = base.get("client_mode") or "auto"
-        raise RuntimeError(f"Нет совместимой 1С {required} ({kind}, {client}, {mode}). "
-                           f"Установлены {found}. Для файловой ИБ в авторежиме и DESIGNER нужен 1cv8.")
+    exe = require_platform_exe(base, settings, mode, log)
     if not connect or re.search(r"(?i)(?:^|;)\s*(?:pwd|password)\s*=", connect):
         raise ValueError("Проверьте подключение. Пароль в строке запуска недопустим.")
     if kind == "web":
@@ -535,14 +534,22 @@ def build_1c_args(base: dict, settings: dict, mode: str):
                 or url.query or url.fragment or "\\" in connect):
             raise ValueError("Укажите веб-адрес базы без данных доступа и параметров.")
     prefix = {"server": "/S", "web": "/WS", "file": "/F"}[kind]
-    args = [exe, mode, prefix + connect]
+    args = [exe, mode, prefix + connect, *DIRECT_CLIENT_FLAGS]
     user = base.get("user") or base.get("login")
     if user:
         args.append("/N" + user)
     launch_params = base.get("launch_parameters") or base.get("launch_params") or ""
     if launch_params:
         start = len(args)
+        # Запрещаем повторный выбор приложения, версии и подмену подключения.
         args.extend(shlex.split(launch_params))
+        fixed = {option.casefold() for option in DIRECT_CLIENT_FLAGS}
+        args[start:] = [token for token in args[start:] if token.casefold() not in fixed]
+        for token in args[start:]:
+            if re.match(r"(?i)^(?:[/\-](?:AppAuto|AppArch|Version|V(?:$|\d)|IBName|"
+                        r"F(?!orce|ormat)|S(?!afeMode|ession|plash|how|ystem)|WS(?!N|P))"
+                        r"|ENTERPRISE$|DESIGNER$|CREATEINFOBASE$)", token):
+                raise ValueError("Уберите из параметров запуска смену клиента, версии или подключения.")
         if any(re.match(r"(?i)^(?:[/\-]P(?!erfect$|rivilegedMode$|ort\b)|/IBConnectionString|/WSP|/ProxyPassword|--?pass)", x)
                or re.search(r"(?i)(?:^|;)\s*(?:pwd|password)\s*=", x) for x in args[start:]):
             raise ValueError("Параметры авторизации нельзя передавать в строке запуска.")
@@ -665,9 +672,7 @@ def detect_metadata_by_dump(base: dict, settings: dict, log_func):
     if kind == "web":
         raise RuntimeError("Для web-базы DumpConfigToFiles напрямую не выполняется.")
 
-    platform = select_platform_exe_for_base(base, settings, "DESIGNER")
-    if not platform:
-        raise RuntimeError("Платформа 1С для DESIGNER не найдена.")
+    args = build_1c_args(base, settings, "DESIGNER", log_func)
 
     reports_dir = Path(settings.get("reports_dir") or str(Path.home() / "Updater1C" / "1c-update-reports"))
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -681,7 +686,6 @@ def detect_metadata_by_dump(base: dict, settings: dict, log_func):
 
     out_file = reports_dir / f"{safe_name(base.get('name') or 'base')}_DumpConfigToFiles_{now_stamp()}.out"
 
-    args = build_1c_args(base, settings, "DESIGNER")
     args.extend([
         "/DisableStartupDialogs",
         "/DisableStartupMessages",
@@ -1562,7 +1566,7 @@ def _dialog_area(dialog, width, height):
 
 
 class PlatformVersionSelectDialog(Gtk.Dialog):
-    def __init__(self, parent, current=""):
+    def __init__(self, parent, current="", settings=None, base=None):
         super().__init__(
             title="Выбор версии платформы 1С — Обновлятор 1C Linux",
             transient_for=parent,
@@ -1587,12 +1591,18 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
             0,
         )
 
-        settings = {}
-        try:
-            config = load_json(find_config_file(), {})
-            settings = dict(config.get("settings") or {})
-        except Exception:
-            settings = {}
+        if settings is None:
+            settings = load_json(find_config_file(), {}).get("settings") or {}
+        settings = dict(settings)
+        base = dict(base or {"kind": "file"})
+        self._closed = False
+        self.connect("destroy", lambda *_: setattr(self, "_closed", True))
+        refresh_button = Gtk.Button(label="Обновить список")
+        status = Gtk.Label(xalign=0)
+        controls = Gtk.Box(spacing=8)
+        controls.pack_start(status, True, True, 0)
+        controls.pack_end(refresh_button, False, False, 0)
+        main.pack_start(controls, False, False, 0)
 
         self.store = Gtk.ListStore(str, str)
         self.tree = Gtk.TreeView(model=self.store)
@@ -1609,7 +1619,7 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
 
         r2 = Gtk.CellRendererText()
         c2 = Gtk.TreeViewColumn(
-            "Фактически будет использовано",
+            "Выбор для Предприятия и состав установок",
             r2,
             text=1,
         )
@@ -1617,52 +1627,56 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
         c2.set_resizable(True)
         self.tree.append_column(c2)
 
-        rows = []
+        def inventory():
+            from core.onec_platforms import refresh
+            refresh()
+            rows = []
+            for rule in ("8.*", "8.3", "8.5"):
+                _, names, requirements = _client_requirements(dict(base, platform_version=rule), "ENTERPRISE")
+                version = resolve_platform_version(rule, settings, names, **requirements) if names else ""
+                rows.append((rule, version or "нет подходящей установки"))
+            for directory in _platform_directories(settings):
+                info = _inspect_platform(directory)
+                rows.append((info.version, info.summary() + " — " + str(directory)))
+            return rows
 
-        for rule in ("8.*", "8.3", "8.5"):
-            resolved = resolve_platform_version(
-                rule,
-                settings=settings,
-            )
-            exe = resolve_platform_executable(
-                rule,
-                settings=settings,
-                executable_names=("1cv8c", "1cv8"),
-            )
+        def show_rows(rows, chosen):
+            if self._closed:
+                return False
+            self.store.clear()
+            selected = None
+            for version, description in rows:
+                row = self.store.append([version, description])
+                if version == chosen and selected is None:
+                    selected = row
+            if rows:
+                selected = selected or self.store.get_iter_first()
+                self.tree.get_selection().select_iter(selected)
+                self.tree.scroll_to_cell(self.store.get_path(selected))
+            status.set_text(f"Найдено каталогов с клиентами или стартером — {len(rows) - 3}"
+                            if rows else "Ошибка поиска. Проверьте каталог платформ.")
+            refresh_button.set_sensitive(True)
+            self.set_response_sensitive(Gtk.ResponseType.OK, bool(rows))
+            return False
 
-            if resolved:
-                description = resolved
-                if exe:
-                    description += f" — {exe}"
-            else:
-                description = "подходящая установленная платформа не найдена"
+        def reload_rows(*_):
+            chosen = self.selected_version() or str(current or "").strip()
+            status.set_text("Проверка компонентов и зависимостей…")
+            refresh_button.set_sensitive(False)
+            self.set_response_sensitive(Gtk.ResponseType.OK, False)
+            self.store.clear()
 
-            rows.append((rule, description))
+            def work():
+                try:
+                    rows = inventory()
+                except Exception:
+                    rows = []
+                GLib.idle_add(show_rows, rows, chosen)
 
-        for version, version_dir in find_platform_version_dirs(settings).items():
-            executables = []
-            for exe_name in ("1cv8", "1cv8c", "1cv8s"):
-                if (version_dir / exe_name).is_file():
-                    executables.append(exe_name)
+            threading.Thread(target=work, daemon=True).start()
 
-            description = str(version_dir)
-            if executables:
-                description += " — " + ", ".join(executables)
-
-            rows.append((version, description))
-
-        current = str(current or "").strip()
-        selected_iter = None
-        seen = set()
-
-        for version, description in rows:
-            if version in seen:
-                continue
-
-            seen.add(version)
-            tree_iter = self.store.append([version, description])
-            if version == current:
-                selected_iter = tree_iter
+        refresh_button.connect("clicked", reload_rows)
+        self.refresh_platforms = reload_rows
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(
@@ -1678,8 +1692,8 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
 
         hint = Ui.label(
             "<small>"
-            "8.* — самая свежая установленная 8.x; "
-            "8.3 / 8.5 — самая свежая версия соответствующей ветки. "
+            "8.* — самая свежая подходящая 8.x. "
+            "8.3 / 8.5 — выбор в пределах ветки. "
             "Конкретный номер фиксирует точную версию."
             "</small>"
         )
@@ -1689,24 +1703,7 @@ class PlatformVersionSelectDialog(Gtk.Dialog):
             pass
         main.pack_start(hint, False, False, 0)
 
-        if selected_iter is None:
-            first = self.store.get_iter_first()
-            if first is not None:
-                selected_iter = first
-
-        if selected_iter is not None:
-            selection = self.tree.get_selection()
-            selection.select_iter(selected_iter)
-            try:
-                self.tree.scroll_to_cell(
-                    self.store.get_path(selected_iter),
-                    None,
-                    False,
-                    0.0,
-                    0.0,
-                )
-            except Exception:
-                pass
+        reload_rows()
 
         self.tree.connect(
             "row-activated",
@@ -1755,7 +1752,6 @@ LAUNCH_PARAM_CATALOG = [
     ("ОБА", "Сеанс", "Код разрешения при блокировке соединений", "/UC "),
     ("ОБА", "Локализация", "Язык интерфейса", "/L ru"),
     ("ОБА", "Локализация", "Язык/регион сеанса", "/VL ru"),
-    ("ENTERPRISE", "Режим приложения", "Автоматический выбор режима приложения", "/AppAutoCheckMode"),
     ("ENTERPRISE", "Режим приложения", "Запустить управляемое приложение", "/RunModeManagedApplication"),
     ("ENTERPRISE", "Режим приложения", "Запустить обычное приложение", "/RunModeOrdinaryApplication"),
     ("ENTERPRISE", "Окно", "Обычный режим главного окна", "/MainWindowMode Normal"),
@@ -1802,14 +1798,8 @@ LAUNCH_PARAM_CATALOG = [
     ("ОБА", "Часто используемые", "Режим технического специалиста", "/TechnicalSpecialistMode"),
     ("ОБА", "Лицензирование", "Искать аппаратные ключи защиты", "/UseHwLicenses+"),
     ("ОБА", "Лицензирование", "Не искать аппаратные ключи защиты", "/UseHwLicenses-"),
-    ("ОБА", "Запуск", "Автоматически подобрать версию платформы", "/AppAutoCheckVersion+"),
     ("ОБА", "Запуск", "Не подбирать версию платформы автоматически", "/AppAutoCheckVersion-"),
-    ("ОБА", "Запуск", "Автоматически устанавливать последнюю подходящую версию", "/AppAutoInstallLastVersion+"),
     ("ОБА", "Запуск", "Не устанавливать новую версию автоматически", "/AppAutoInstallLastVersion-"),
-    ("ОБА", "Архитектура", "Только 64-битный клиент", "/AppArch x86_64"),
-    ("ОБА", "Архитектура", "Предпочитать 64-битный клиент", "/AppArch x86_64_prt"),
-    ("ОБА", "Архитектура", "Только 32-битный клиент", "/AppArch x86"),
-    ("ОБА", "Архитектура", "Предпочитать 32-битный клиент", "/AppArch x86_prt"),
     ("ENTERPRISE", "Окно", "Рабочее место", "/MainWindowMode Workplace"),
     ("ENTERPRISE", "Окно", "Встроенное рабочее место", "/MainWindowMode EmbeddedWorkplace"),
     ("ENTERPRISE", "Окно", "Полноэкранное рабочее место", "/MainWindowMode FullscreenWorkplace"),
@@ -2630,7 +2620,9 @@ class BaseDialog(Gtk.Dialog):
 
     def on_find_platform_versions(self, *_):
         current = self.platform.get_text().strip()
-        dlg = PlatformVersionSelectDialog(self, current)
+        base = dict(self.base, kind=combo_get_text(self.kind), connect=self.connect.get_text(),
+                    client_mode=client_mode_from_caption(combo_get_text(self.client_mode)))
+        dlg = PlatformVersionSelectDialog(self, current, base=base)
         if dlg.run() == Gtk.ResponseType.OK:
             selected = dlg.selected_version()
             if selected:
@@ -4540,6 +4532,9 @@ class MainWindow(Gtk.Window):
     def __init__(self):
         super().__init__(title=APP_NAME)
 
+        self._launch_closed = False
+        self._pending_launches = set()
+        self.connect("destroy", lambda *_: setattr(self, "_launch_closed", True))
         self._base_password_runtime_cache = {}
         self._last_launch_guard = {"key": "", "time": 0.0}
         self._settings_widgets = {}
@@ -6208,7 +6203,7 @@ class MainWindow(Gtk.Window):
         import subprocess
         from datetime import datetime
 
-        args = build_1c_args(base, self.settings, "DESIGNER")
+        args = build_1c_args(base, self.settings, "DESIGNER", log)
         args.extend(extra_args)
 
         env = self.onec_command_env_for_maintenance()
@@ -6738,26 +6733,11 @@ class MainWindow(Gtk.Window):
             or "8.*"
         ).strip() or "8.*"
 
-        for key in ("platform_path", "platform_exe"):
-            raw = str(base.get(key) or "").strip()
-            if not raw:
-                continue
-
-            candidate = Path(raw).expanduser()
-            if (
-                candidate.is_file()
-                and candidate.name == "1cv8c"
-                and platform_rule_matches(rule, candidate.parent.name)
-                and os.access(candidate, os.X_OK)
-            ):
-                return str(candidate)
-
-        return resolve_platform_executable(
-            rule,
-            settings=self.settings,
-            executable_names=("1cv8c",),
-        )
-
+        base.update(kind="web", platform_version=rule)
+        _, names, requirements = _client_requirements(base, "ENTERPRISE")
+        if "1cv8c" not in names:
+            return ""
+        return resolve_platform_executable(rule, self.settings, ("1cv8c",), **requirements)
 
 
     def selected_base_index(self):
@@ -8643,20 +8623,7 @@ class MainWindow(Gtk.Window):
             selector.destroy()
 
     def find_1c_executable_for_create(self, base):
-        try:
-            exe = select_platform_exe_for_base(base, self.settings if hasattr(self, "settings") else {}, "DESIGNER")
-
-            if exe:
-                return exe
-        except Exception:
-            pass
-
-        platforms = find_platforms()
-
-        if platforms:
-            return next(iter(platforms.values()))
-
-        raise RuntimeError("Не найден исполняемый файл платформы 1С")
+        return require_platform_exe(base, self.settings, "DESIGNER", self._append_log_safe)
 
     def run_1c_command_for_add_base(self, args, timeout=3600):
         import os
@@ -8670,7 +8637,7 @@ class MainWindow(Gtk.Window):
                 env["LD_PRELOAD"] = lib if not old else lib + ":" + old
                 break
 
-        self._append_log("Команда 1С: " + " ".join(str(x) for x in args))
+        self._append_log_safe(f"Команда 1С {Path(args[0]).name} {args[1]}")
 
         proc = subprocess.run(
             args,
@@ -8680,11 +8647,6 @@ class MainWindow(Gtk.Window):
             timeout=timeout,
             env=env,
         )
-
-        out = proc.stdout or ""
-
-        if out.strip():
-            self._append_log(out.strip()[-4000:])
 
         if proc.returncode != 0:
             raise RuntimeError(f"Команда 1С завершилась с кодом {proc.returncode}")
@@ -8711,7 +8673,7 @@ class MainWindow(Gtk.Window):
 
         out = reports_dir / f"{safe_name(base.get('name') or 'new_base')}_create_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 
-        self._append_log(f"Создание информационной базы: {base.get('name')}")
+        self._append_log_safe(f"Создание информационной базы: {base.get('name')}")
 
         self.run_1c_command_for_add_base(
             [exe, "CREATEINFOBASE", f"File=\"{path}\"", "/Out", str(out), "-NoTruncate"],
@@ -8721,7 +8683,7 @@ class MainWindow(Gtk.Window):
         base["connect"] = str(path)
 
         if not template_path:
-            self._append_log(f"Пустая база создана: {path}")
+            self._append_log_safe(f"Пустая база создана: {path}")
             return
 
         t = Path(template_path).expanduser()
@@ -8745,37 +8707,37 @@ class MainWindow(Gtk.Window):
                 t = cf
             elif onecd:
                 shutil.copy2(onecd, path / "1Cv8.1CD")
-                self._append_log(f"База создана копированием 1Cv8.1CD: {onecd}")
+                self._append_log_safe(f"База создана копированием 1Cv8.1CD: {onecd}")
                 return
             else:
-                self._append_log("В папке шаблона не найден 1Cv8.dt / 1Cv8.cf / 1Cv8.1CD. Создана пустая база.")
+                self._append_log_safe("В папке шаблона не найден 1Cv8.dt / 1Cv8.cf / 1Cv8.1CD. Создана пустая база.")
                 return
 
         suffix = t.suffix.lower()
 
         if suffix == ".dt":
-            self._append_log(f"Восстановление .dt: {t}")
+            self._append_log_safe(f"Восстановление .dt: {t}")
             self.run_1c_command_for_add_base(
-                [exe, "DESIGNER", f"/F{path}", "/RestoreIB", str(t), "/Out", str(out), "-NoTruncate"],
+                [exe, "DESIGNER", f"/F{path}", *DIRECT_CLIENT_FLAGS, "/RestoreIB", str(t), "/Out", str(out), "-NoTruncate"],
                 timeout=3600,
             )
 
         elif suffix == ".cf":
-            self._append_log(f"Загрузка .cf: {t}")
+            self._append_log_safe(f"Загрузка .cf: {t}")
             self.run_1c_command_for_add_base(
-                [exe, "DESIGNER", f"/F{path}", "/LoadCfg", str(t), "/Out", str(out), "-NoTruncate"],
+                [exe, "DESIGNER", f"/F{path}", *DIRECT_CLIENT_FLAGS, "/LoadCfg", str(t), "/Out", str(out), "-NoTruncate"],
                 timeout=3600,
             )
 
-            self._append_log("Обновление структуры базы после .cf")
+            self._append_log_safe("Обновление структуры базы после .cf")
             self.run_1c_command_for_add_base(
-                [exe, "DESIGNER", f"/F{path}", "/UpdateDBCfg", "-Dynamic+", "/Out", str(out), "-NoTruncate"],
+                [exe, "DESIGNER", f"/F{path}", *DIRECT_CLIENT_FLAGS, "/UpdateDBCfg", "-Dynamic+", "/Out", str(out), "-NoTruncate"],
                 timeout=3600,
             )
 
         elif t.name == "1Cv8.1CD":
             shutil.copy2(t, path / "1Cv8.1CD")
-            self._append_log(f"База создана копированием 1Cv8.1CD: {t}")
+            self._append_log_safe(f"База создана копированием 1Cv8.1CD: {t}")
 
         else:
             raise RuntimeError("Поддерживаются шаблоны .dt, .cf, папка шаблона или 1Cv8.1CD")
@@ -8902,23 +8864,35 @@ class MainWindow(Gtk.Window):
             base = self.build_base_from_add_dialog(dlg)
             template_path = self.add_dialog_template_value(dlg)
 
-            if action == "empty":
-                self.create_infobase_from_add_dialog(dlg, base, "")
+            if action == "template" and not template_path:
+                raise RuntimeError("Не выбран шаблон 1С (.dt/.cf/папка).")
+            if action in ("empty", "template") or (action == "existing" and template_path):
+                # Вложенный цикл GTK обслуживает события до окончания создания.
+                # В рабочем потоке нет обращений к полям или кнопкам диалога.
+                progress = Gtk.Dialog(title="Создание базы", transient_for=dlg, modal=True)
+                progress.set_deletable(False)
+                progress.connect("close", lambda widget: widget.stop_emission_by_name("close"))
+                progress.get_content_area().add(Gtk.Label(label="Проверка платформы и создание базы…",
+                                                          margin=20))
+                progress.show_all()
+                errors = []
 
-            elif action == "template":
-                if not template_path:
-                    raise RuntimeError("Не выбран шаблон 1С (.dt/.cf/папка).")
+                def create():
+                    try:
+                        self.create_infobase_from_add_dialog(
+                            dlg, base, "" if action == "empty" else template_path)
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        GLib.idle_add(progress.response, Gtk.ResponseType.OK)
 
-                self.create_infobase_from_add_dialog(dlg, base, template_path)
-
-            elif action == "existing" and template_path:
-                # Старая рабочая логика: существующая база + заполненный шаблон
-                # значит создать новую file-базу по указанному пути и загрузить .dt/.cf/1Cv8.1CD.
-                self.create_infobase_from_add_dialog(dlg, base, template_path)
-
-            elif action == "existing":
-                if not base.get("connect"):
-                    raise RuntimeError("Не заполнен путь/server/base/URL.")
+                threading.Thread(target=create, daemon=True).start()
+                progress.run()
+                progress.destroy()
+                if errors:
+                    raise errors[0]
+            elif action == "existing" and not base.get("connect"):
+                raise RuntimeError("Не заполнен путь/server/base/URL.")
 
             self.commit_base_changes([*self.bases, base])
 
@@ -9368,11 +9342,7 @@ class MainWindow(Gtk.Window):
             except Exception:
                 pass
 
-    def build_1c_launch_args(self, mode="ENTERPRISE"):
-        # UPDATER1C_DESIGNER_LAUNCH_FIX_20260626
-        mode = (mode or "ENTERPRISE").upper()
-        import shlex
-
+    def _launch_record(self):
         vals = self.selected_base_values()
 
         if not vals or vals.get("is_group"):
@@ -9388,16 +9358,15 @@ class MainWindow(Gtk.Window):
             record["platform_version"] = vals["platform"]
         if hasattr(self, "get_base_user_text"):
             record["user"] = self.get_base_user_text() or record.get("user", "")
-        return build_1c_args(record, self.settings, mode)
+        return record
+
+    def build_1c_launch_args(self, mode="ENTERPRISE", *, record=None, settings=None, log=None):
+        if record is None:
+            record = MainWindow._launch_record(self)
+        return build_1c_args(record, self.settings if settings is None else settings, mode, log)
 
 
     def launch_selected_base(self, mode="ENTERPRISE"):
-        import os
-        import re
-        import time
-        import subprocess
-        from pathlib import Path
-
         vals = self.selected_base_values()
 
         if not vals:
@@ -9413,7 +9382,8 @@ class MainWindow(Gtk.Window):
         guard = getattr(self, "_last_launch_guard", {"key": "", "time": 0.0})
         now = time.monotonic()
 
-        if guard.get("key") == launch_key and now - float(guard.get("time") or 0) < 1.5:
+        if launch_key in self._pending_launches or (
+                guard.get("key") == launch_key and now - float(guard.get("time") or 0) < 1.5):
             self._append_log("Повторный запуск проигнорирован: защита от двойного события.")
             return
 
@@ -9424,50 +9394,58 @@ class MainWindow(Gtk.Window):
         except Exception as e:
             self._append_log(f"Не удалось сохранить данные входа перед запуском ({type(e).__name__})")
 
-        name = vals.get("name") or "-"
-        try:
-            args = self.build_1c_launch_args(mode)
-        except (RuntimeError, ValueError) as exc:
-            self._append_log(str(exc))
-            self.show_add_base_error("Не удалось запустить 1С", str(exc))
-            return
-
-        # UPDATER1C_DESIGNER_LAUNCH_FIX_20260626
-        # Защита от старых веток кода: при запуске конфигуратора не допускаем ENTERPRISE.
         launch_mode = (mode or "ENTERPRISE").upper()
-        if launch_mode == "DESIGNER" and args:
-            if len(args) == 1:
-                args.append("DESIGNER")
-            else:
-                first_mode = str(args[1]).upper()
-                if first_mode in ("ENTERPRISE", "DESIGNER"):
-                    args[1] = "DESIGNER"
-                else:
-                    args.insert(1, "DESIGNER")
+        record = self._launch_record()
+        settings = dict(self.settings)
+        self._pending_launches.add(launch_key)
+        diagnostics = []
 
-        env = os.environ.copy()
-        self._append_log(f"Запуск 1С {Path(args[0]).name} {launch_mode}. ARGS_REPR=<redacted>")
-        try:
-            process = subprocess.Popen(args, close_fds=True, env=env, start_new_session=True)
-        except OSError as exc:
-            self.show_add_base_error("Ошибка запуска 1С", f"Проверьте доступность клиента. Код ОС {exc.errno}.")
-            return
-        with self._active_process_lock:
-            self._active_process = process
-            self._operation_state = "running"
-
-        def clear_launch_process():
+        def finish(args, error):
+            self._pending_launches.discard(launch_key)
+            if self._launch_closed:
+                return
+            if error:
+                self._append_log(error)
+                self.show_add_base_error("Не удалось запустить 1С", error)
+                return
+            for message in diagnostics:
+                self._append_log(message)
+            env = os.environ.copy()
+            self._append_log(f"Запуск 1С {Path(args[0]).parent.name}/{Path(args[0]).name} {launch_mode}. ARGS_REPR=<redacted>")
             try:
-                process.wait()
-            except Exception:
-                pass
+                process = subprocess.Popen(args, close_fds=True, env=env, start_new_session=True)
+            except OSError as exc:
+                self.show_add_base_error("Ошибка запуска 1С", f"Проверьте доступность клиента. Код ОС {exc.errno}.")
+                return
             with self._active_process_lock:
-                if self._active_process is process:
-                    self._active_process = None
-                    self._operation_state = "idle"
+                self._active_process = process
+                self._operation_state = "running"
 
-        threading.Thread(target=clear_launch_process, daemon=True).start()
-        self._append_log("Процесс 1С запущен.")
+            def clear_launch_process():
+                try:
+                    process.wait()
+                except Exception:
+                    pass
+                with self._active_process_lock:
+                    if self._active_process is process:
+                        self._active_process = None
+                        self._operation_state = "idle"
+
+            threading.Thread(target=clear_launch_process, daemon=True).start()
+            self._append_log("Процесс 1С запущен.")
+
+        def prepare():
+            try:
+                args = self.build_1c_launch_args(launch_mode, record=record, settings=settings,
+                                                 log=diagnostics.append)
+            except (RuntimeError, ValueError) as exc:
+                GLib.idle_add(finish, None, str(exc))
+            except Exception:
+                GLib.idle_add(finish, None, "Не удалось проверить компоненты 1С.")
+            else:
+                GLib.idle_add(finish, args, "")
+
+        threading.Thread(target=prepare, daemon=True).start()
 
     def on_run_base_stub(self, *_):
         try:
@@ -9724,60 +9702,9 @@ class MainWindow(Gtk.Window):
         root = platform_root_from_settings(self.settings)
         self.settings["platform_root"] = str(root)
 
-        found = find_platform_version_dirs(self.settings)
-
-        lines = [
-            f"Каталог установки: {root}",
-            "",
-        ]
-
-        for rule in ("8.*", "8.3", "8.5"):
-            resolved = resolve_platform_version(
-                rule,
-                settings=self.settings,
-            )
-            lines.append(f"{rule} -> {resolved or 'не найдено'}")
-
-        lines.append("")
-
-        if found:
-            lines.append("Установленные версии:")
-            for version, version_dir in found.items():
-                names = []
-                for exe_name in ("1cv8", "1cv8c", "1cv8s"):
-                    if (version_dir / exe_name).is_file():
-                        names.append(exe_name)
-
-                suffix = (
-                    ", ".join(names)
-                    if names
-                    else "нет исполняемых файлов"
-                )
-                lines.append(f"{version}: {version_dir} [{suffix}]")
-        else:
-            lines.append(
-                "Установленные платформы в этом каталоге не найдены."
-            )
-
-        dialog = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            text="Установленные платформы 1С",
-        )
-        dialog.format_secondary_text("\n".join(lines))
+        dialog = PlatformVersionSelectDialog(self, settings=self.settings)
         dialog.run()
         dialog.destroy()
-
-        self._append_log(
-            "Поиск платформ 1С: "
-            + (
-                ", ".join(found.keys())
-                if found
-                else "ничего не найдено"
-            )
-        )
 
 
     def _form_tab(self, rows, combos=False, service=False):
@@ -10999,7 +10926,7 @@ class MainWindow(Gtk.Window):
             log(f"Не удалось сохранить новую версию конфигурации {new_version}: {type(e).__name__}: {e}")
 
     def run_1c_update_batch(self, log, base: dict, mode: str, extra_args: list, timeout: int, hidden_xvfb: bool = False):
-        args = build_1c_args(base, self.settings, mode)
+        args = build_1c_args(base, self.settings, mode, log)
         args.extend(extra_args)
 
         final_args = list(args)

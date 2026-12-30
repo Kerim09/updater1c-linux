@@ -25,8 +25,8 @@ class LaunchParamsCatalog120Tests(unittest.TestCase):
     def test_extended_practical_catalog(self):
         for key in (
             "/ClearCache", "/TechnicalSpecialistMode", "/UseHwLicenses+", "/UseHwLicenses-",
-            "/AppAutoCheckVersion+", "/AppAutoCheckVersion-", "/AppAutoInstallLastVersion+",
-            "/AppAutoInstallLastVersion-", "/AppArch x86_64", "/DisableHomePageForms",
+            "/AppAutoCheckVersion-",
+            "/AppAutoInstallLastVersion-", "/DisableHomePageForms",
             "/DisableSplash", "/DisableUnrecoverableErrorMessage", "/DisplayUserNotificationList",
             "/Z ", "/TestManager", "/TestClient", "-TPort", "-TestClientID", "-TURL=",
             "/UILogRecorder", "/LogUI", "/DisableBackgroundIndexBuild", "/DumpResult ",
@@ -34,6 +34,9 @@ class LaunchParamsCatalog120Tests(unittest.TestCase):
         ):
             self.assertIn(key, self.text)
         catalog = self.text.split("LAUNCH_PARAM_CATALOG = [", 1)[1].split("\n]", 1)[0]
+        # С 1.2.26 стартер не должен отменять проверенный выбор версии и типа.
+        for key in ("/AppAutoCheckVersion+", "/AppAutoInstallLastVersion+", "/AppArch", "/AppAutoCheckMode"):
+            self.assertNotIn(key, catalog)
         self.assertGreaterEqual(catalog.count('("'), 75)
 
     def test_four_catalog_columns(self):
