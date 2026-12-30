@@ -143,14 +143,44 @@ if i == 10:
         dialog.download_dir.set_text(str(home))
         return Gtk.ResponseType.OK
 
+    from core.onec_download_client import save_verified
+
+    def cancel_button(widget):
+        if isinstance(widget, Gtk.Button) and widget.get_mapped() and widget.get_sensitive():
+            if 'отменить' in (widget.get_label() or '').casefold():
+                return widget
+        if isinstance(widget, Gtk.Container):
+            for child in widget.get_children():
+                button = cancel_button(child)
+                if button is not None:
+                    return button
+
+    archive = home / 'probe.zip'
+    existing = home / 'previous.zip'
+    existing.write_bytes(b'preserved')
+
+    class Response:
+        status_code = 200
+        headers = {'Content-Type': 'application/zip'}
+
+        def iter_content(self, chunk_size):
+            yield b'X' * chunk_size
+            started.set()
+            assert resume.wait(4)
+            yield b'Y'
+
+        def close(self):
+            closed.set()
+
     def transfer(*args, cancel_checker, **kwargs):
         assert threading.current_thread() is not threading.main_thread()
-        started.set()
-        resume.wait(4)
-        observed.append(cancel_checker())
-        return None
+        try:
+            return save_verified(Response, archive, cancelled=cancel_checker)
+        finally:
+            observed.append(cancel_checker())
 
     for attempt in range(2):
+        closed = threading.Event()
         started = threading.Event()
         resume = threading.Event()
         observed, states = [], []
@@ -167,11 +197,16 @@ if i == 10:
             until(started.is_set)
             try:
                 assert not w._platform_download_cancel.is_set()
-                w.on_cancel_operation_real()
+                until(lambda: cancel_button(w) is not None)
+                parts = list(home.glob('*.part'))
+                assert len(parts) == 1 and parts[0].stat().st_size > 0
+                cancel_button(w).emit('clicked')
             finally:
                 resume.set()
             until(lambda: w._platform_download_cancel is None)
-            assert observed == [True]
+            assert observed == [True] and closed.is_set()
+            assert existing.read_bytes() == b'preserved'
+            assert not archive.exists() and not list(home.glob('*.part'))
             assert states[-1] == 'отменено' and 'ошибка' not in states
             other_process.poll.assert_not_called()
 
