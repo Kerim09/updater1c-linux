@@ -929,7 +929,7 @@ def http_json_post(url: str, body: dict, timeout: int = 120, login: str = "", pa
             session.trust_env = False
             response = session.post(url, json=body, headers=headers,
                                     allow_redirects=False, timeout=timeout)
-    except requests.RequestException as exc:
+    except Exception as exc:
         raise RuntimeError(f"update-api: {type(exc).__name__}") from None
     if response.status_code != 200:
         raise RuntimeError(f"update-api: HTTP {response.status_code}")
@@ -937,7 +937,14 @@ def http_json_post(url: str, body: dict, timeout: int = 120, login: str = "", pa
         data = response.json()
     except ValueError:
         raise RuntimeError("Ответ update-api не JSON") from None
-    if not isinstance(data, dict) or data.get("errorName"):
+    if not isinstance(data, dict):
+        raise RuntimeError("Неверная структура ответа API 1С")
+    if data.get("errorName"):
+        reason = (str(data["errorName"]) + " " + str(data.get("errorMessage", ""))).casefold()
+        if re.search(r"подписк|subscription|тариф|договор", reason):
+            raise RuntimeError("Проверьте подписку 1С для выбранного продукта")
+        if re.search(r"auth|авторизац|аутентификац|парол", reason):
+            raise RuntimeError("Сервис обновлений отклонил авторизацию ИТС")
         raise RuntimeError("Сервис обновлений отклонил запрос")
     return data
 
@@ -990,12 +997,20 @@ class GtkOneCUpdateApi:
         return data.get("configurationUpdateDataList") or []
 
 
+def _password_reader(window):
+    """В GTK читаем только поля окна. К ключнице обращается фоновая задача."""
+    cached = window.get_its_password_for_update(cached_only=True)
+    login = window.settings.get("its_login")
+    linked = window.settings.get("its_secret_login", login)
+    return lambda: cached or (gtk_get_its_password({}) if login and linked == login else "")
+
+
 def gtk_get_its_password(settings: dict) -> str:
     # Пароли не читаются из config.json/settings.json. Основное окно получает
     # секрет через u1c_credentials_session после запуска приложения.
     try:
-        from u1c_credentials_session import _secret_tool_lookup, _stable_its_secret_id
-        return _secret_tool_lookup(_stable_its_secret_id(settings)) or ""
+        from u1c_credentials_session import read_its_secret
+        return read_its_secret()
     except Exception:
         return ""
 
@@ -1003,25 +1018,6 @@ def gtk_get_its_password(settings: dict) -> str:
 def extract_release_from_any(value) -> str:
     m = re.search(r"\b\d+(?:\.\d+){2,4}\b", str(value or ""))
     return m.group(0) if m else ""
-
-
-def update_item_release_version(item: dict, fallback: str = "") -> str:
-    candidates = [
-        item.get("version"),
-        item.get("versionNumber"),
-        item.get("release"),
-        item.get("releaseVersion"),
-        item.get("templatePath"),
-        item.get("fileName"),
-        item.get("updateFileName"),
-        item.get("name"),
-        fallback,
-    ]
-    for c in candidates:
-        v = extract_release_from_any(c)
-        if v:
-            return v
-    return ""
 
 
 def _public_metadata(data):
@@ -1067,11 +1063,11 @@ def update_item_filename(item: dict, url: str, fallback: str = "update.zip") -> 
 
 
 def download_url_to_file(url, dest, log_func, login="", password="", progress_func=None,
-                         progress_label="", download_session=None, expected="", cancel_checker=None):
+                         progress_label="", download_session=None, expected="", cancel_checker=None, update=None):
     from core.onec_download_client import OneCDownloadSession, save_verified
     client = download_session or OneCDownloadSession(login, password)
     return save_verified(lambda: client.get(url), dest, expected=expected,
-                         cancelled=cancel_checker, progress=progress_func)
+                         cancelled=cancel_checker, progress=progress_func, update=update)
 
 
 def u1c_config_version_folder(version: str) -> str:
@@ -1154,7 +1150,7 @@ def download_config_update_file_with_fallback(item: dict, program: str, release:
         raise RuntimeError("API не выдал ссылку на обновление")
     downloaded = download_url_to_file(
         url, dest, log_func, login, password, progress_func=progress_func,
-        expected=item.get("sha256") or item.get("SHA256") or "")
+        expected=item.get("sha256") or item.get("SHA256") or "", update=item)
     return prepare_1c_downloaded_update_file(downloaded, dest, release, log_func)
 
 
@@ -2112,33 +2108,12 @@ class TemplateSelectDialogGtk(Gtk.Dialog):
         return name, version
 
     def product_group_name(self, folder, name, version=""):
-        # A local template label is independent of the service identifier.
-        generation = ".".join(str(version).split(".")[:2])
-        labels = {
-            ('Архив', '1.0'): 'Архив',
-            ('БиблиотекаИнтеграцииС1СДокументооборотом', '1.1'): 'Библиотека интеграции с 1С Документооборотом',
-            ('БиблиотекаСтандартныхПодсистем', '2.3'): 'Библиотека стандартных подсистем',
-            ('БиблиотекаСтандартныхПодсистем', '3.1'): 'Библиотека стандартных подсистем',
-            ('БиблиотекаСтандартныхПодсистем', '3.2'): 'Библиотека стандартных подсистем',
-            ('БухгалтерияПредприятия', '3.0'): 'Бухгалтерия предприятия',
-            ('БухгалтерияПредприятияБазовая', '3.0'): 'Бухгалтерия предприятия Базовая',
-            ('БухгалтерияПредприятияКОРП', '3.0'): 'Бухгалтерия предприятия КОРП',
-            ('ДемонстрационнаяКонфигурацияМобильногоПриложения', '1.0'): 'Демонстрационная конфигурация мобильного приложения',
-            ('ДемонстрационноеПриложение', '1.0'): 'Демонстрационное приложение',
-            ('Договоры', '1.0'): 'Договоры',
-            ('ДокументооборотКОРП', '3.0'): 'Документооборот КОРП',
-            ('ДокументооборотКорп', '2.1'): 'Документооборот КОРП',
-            ('ЗарплатаИУправлениеПерсоналом', '3.1'): 'Зарплата и управление персоналом',
-            ('КомплекснаяАвтоматизация', '2.5'): 'Комплексная автоматизация',
-            ('КонвертацияДанныхРедакция21', '2.1'): 'Конвертация данных',
-            ('УправлениеНебольшойФирмой', '3.0'): 'Управление небольшой фирмой',
-            ('УправлениеПредприятием', '2.5'): 'ERP Управление предприятием',
-            ('УправлениеТорговлей', '11.5'): 'Управление торговлей',
-        }
-        product = labels.get((name, generation))
+        from core.onec_products import identify
+        product = identify(name, version)
         if not product:
-            return "Неопознанный шаблон", name or folder.name
-        return f"{product} {generation}", name
+            return "Неопознанный шаблон — проверьте Name и Version", name or folder.name
+        generation = ".".join(str(version).split(".")[:2])
+        return f"{product.title} {generation}", name
 
     def template_variants(self, folder):
         name, version = self.read_template_meta(folder)
@@ -3068,7 +3043,8 @@ def classify_platform_link(title: str):
 
 
 def platform_link_matches_filters(title: str, component: str, os_name: str, bit64: bool, arm: bool, elbrus: bool, web_clients: bool):
-    t = (title or "").lower()
+    # Сопутствующие клиенты из второй части заголовка не определяют ОС поставки.
+    t = (title or "").lower().split(" + ", 1)[0]
     os_low = (os_name or "").lower()
     comp = component or "Все компоненты платформы"
     if re.search(r"контрольн|sha[- ]?\d|md5|список измен|документаци", t):
@@ -3081,7 +3057,7 @@ def platform_link_matches_filters(title: str, component: str, os_name: str, bit6
     if "mac" in os_low and not ("macos" in t or "mac os" in t):
         return False
 
-    if bit64 and not ("64" in t or "x86_64" in t or "amd64" in t):
+    if bit64 and not re.search(r"(?:\b64(?:-bit| бит)|x86_64|amd64|arm64|aarch64|(?:client|server|deb|rpm)64|\b64\b)", t):
         return False
 
     if not arm and ("arm" in t or "aarch64" in t):
@@ -3097,7 +3073,7 @@ def platform_link_matches_filters(title: str, component: str, os_name: str, bit6
     if web_clients and not ("веб" in t or "web" in t):
         return False
 
-    if comp == "Сервер" and "сервер" not in t and "server" not in t:
+    if comp == "Сервер" and not re.search("сервер|server|технологическая платформа", t):
         return False
 
     if comp == "Тонкий клиент" and "тонкий клиент" not in t and "thin client" not in t:
@@ -3601,11 +3577,11 @@ def filename_from_content_disposition(headers) -> str:
 
 
 def config_project_nick(program: str) -> str:
-    """Only explicit, edition-specific catalog entries for full distributions."""
-    projects = {"Accounting": "Accounting30", "Trade": "Trade110", "HRM": "HRM30"}
-    if program not in projects:
+    """Проверенные форматы полных поставок. Код каталога не равен коду API."""
+    from core.onec_products import BY_API
+    if program not in ("Accounting", "Trade", "HRM"):
         raise ValueError("Проект полной поставки для этой редакции не подтверждён")
-    return projects[program]
+    return BY_API[program].catalog
 
 
 def download_by_releases_version_file(
@@ -3628,9 +3604,12 @@ def download_by_releases_version_file(
     url = extract_download_distribution_href(response.url, response.text)
     if not url:
         raise RuntimeError("Сервис не выдал ссылку на дистрибутив.")
+    from core.onec_download_client import OneCDownloadSession
+    checksum = client.file_checksum(response.text) or item.get("sha256", "")
     dest = Path(dest_dir) / _safe_filename(item.get("fileName", ""))
+    files = OneCDownloadSession(login, password, catalog=client)
     return download_url_to_file(url, dest, log_func, login, password, progress_func,
-                                expected=item.get("sha256", ""), cancel_checker=cancel_checker)
+                                download_session=files, expected=checksum, cancel_checker=cancel_checker)
 
 
 
@@ -3983,19 +3962,21 @@ class PlatformDownloadDialog(Gtk.Dialog):
         self.available_store.clear()
         self.queue_store.clear()
 
+        self._version_request = request_id = object()
+        self._file_request = None
         self.available_store.append([f"Подготовка списка версий платформы {branch}..."])
 
         parent = self.get_transient_for()
         login = ""
-        password = ""
+        read_password = lambda: ""
         try:
             login = parent.settings.get("its_login") if parent is not None else ""
-            password = parent.get_its_password_for_update() if parent is not None else ""
+            read_password = _password_reader(parent) if parent is not None else lambda: ""
         except Exception:
             pass
 
         def finish(versions, error=""):
-            if branch != self.selected_branch:
+            if branch != self.selected_branch or self._version_request is not request_id:
                 return False
             self.available_store.clear()
             if error:
@@ -4015,7 +3996,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
         def load_versions():
             try:
-                client = make_releases_platform_client(login, password, branch)
+                client = make_releases_platform_client(login, read_password(), branch)
                 versions = [
                     version for version in client.platform_versions()
                     if version.startswith(branch + ".")
@@ -4063,7 +4044,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                    self.web_clients.get_active())
         owner = self.get_transient_for()
         login = owner.settings.get("its_login", "")
-        password = owner.get_its_password_for_update()
+        read_password = _password_reader(owner)
         branch = self.selected_branch
         self.available_store.append(["Загрузка опубликованных файлов…"])
 
@@ -4083,7 +4064,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
         def work():
             try:
-                client = make_releases_platform_client(login, password, branch)
+                client = make_releases_platform_client(login, read_password(), branch)
                 GLib.idle_add(finish, client.version_files(version))
             except Exception as error:
                 GLib.idle_add(finish, [], f"Ошибка каталога: {error}")
@@ -4230,12 +4211,12 @@ class PlatformDownloadDialog(Gtk.Dialog):
         delete_after = self.delete_after.get_active()
 
         login = ""
-        password = ""
+        read_password = lambda: ""
 
         if parent is not None:
             try:
                 login = parent.settings.get("its_login") or ""
-                password = parent.get_its_password_for_update()
+                read_password = _password_reader(parent)
             except Exception:
                 pass
 
@@ -4255,6 +4236,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                 started=started,
             )
 
+            password = read_password()
             log("=== Скачивание платформы 1С ===")
             log(f"Элементов в очереди: {len(items)}")
             log(f"Каталог скачивания: {dest_dir}")
@@ -5346,20 +5328,9 @@ class MainWindow(Gtk.Window):
         base_name="",
         config_version="",
     ):
-        # Exact internal names and generations from 1cv8.mft. Service IDs
-        # must also have a matching configurationUpdateResponse.
-        name = str(config_name or "").strip()
-        match = re.match(r"^(\d+\.\d+)\.", str(config_version or ""))
-        if not match:
-            return ""
-        products = {
-            ("БухгалтерияПредприятия", "3.0"): "Accounting",
-            ("БухгалтерияПредприятияКОРП", "3.0"): "AccountingCorp",
-            ("БухгалтерияПредприятияБазовая", "3.0"): "AccountingBase",
-            ("ЗарплатаИУправлениеПерсоналом", "3.1"): "HRM",
-            ("УправлениеТорговлей", "11.5"): "Trade",
-        }
-        return products.get((name, match[1]), "")
+        from core.onec_products import identify
+        product = identify(config_name, config_version)
+        return product.api if product else ""
 
     def refresh_bases_tree_keep_selected(self, base):
         """Сохраняет конфиг и перерисовывает список баз после проверки настроек."""
@@ -9509,7 +9480,7 @@ class MainWindow(Gtk.Window):
         save_json(self.config_path, self.config)
 
 
-    def get_its_password_for_update(self):
+    def get_its_password_for_update(self, *, cached_only=False):
         try:
             if hasattr(self, "its_password_entry"):
                 typed = self.its_password_entry.get_text() or ""
@@ -9518,6 +9489,8 @@ class MainWindow(Gtk.Window):
         except Exception:
             pass
 
+        if cached_only:
+            return getattr(self, "_its_password_runtime_cache", "")
         try:
             from u1c_credentials_session import _lookup_its
             value = _lookup_its(self) or ""
@@ -9982,9 +9955,9 @@ class MainWindow(Gtk.Window):
             return
 
         login = self.settings.get("its_login") or ""
-        password = self.get_its_password_for_update()
+        read_password = _password_reader(self)
 
-        if not login or not password:
+        if not login:
             self._append_log(
                 "ОШИБКА: не заполнены логин/пароль ИТС. "
                 "Проверьте вкладку Настройки программы → ИТС."
@@ -10013,7 +9986,7 @@ class MainWindow(Gtk.Window):
             )
 
             if not program:
-                self._append_log(f"Не подтверждён продукт {name}. Укажите код вручную в свойствах.")
+                self._append_log(f"Не определён продукт {name}. Проверьте внутреннее имя и редакцию. Для этой пары нет подтверждённого кода обновлений.")
                 continue
 
             jobs.append(
@@ -10102,6 +10075,9 @@ class MainWindow(Gtk.Window):
             last_release = "-"
 
             try:
+                password = read_password()
+                if not password:
+                    raise RuntimeError("Пароль ИТС недоступен. Проверьте учётную запись и ключницу.")
                 api = GtkOneCUpdateApi(
                     login,
                     password,
@@ -10371,7 +10347,8 @@ class MainWindow(Gtk.Window):
                             if dest.exists():
                                 if dest.is_symlink():
                                     raise ValueError("Ссылка в каталоге обновлений")
-                                validate_downloaded_update_file(dest)
+                                from core.onec_download_client import verify_update
+                                verify_update(dest, item)
                             if not dest.exists():
                                 def progress_callback(
                                     percent,
@@ -11354,8 +11331,8 @@ class MainWindow(Gtk.Window):
             return
 
         login = self.settings.get("its_login") or ""
-        password = self.get_its_password_for_update()
-        if not login or not password:
+        read_password = _password_reader(self)
+        if not login:
             self._append_log(
                 "ОШИБКА: не заполнены логин/пароль ИТС. "
                 "Проверьте вкладку Настройки программы → ИТС."
@@ -11386,6 +11363,7 @@ class MainWindow(Gtk.Window):
                     "Загрузка полного дистрибутива",
                 )
 
+            password = read_password()
             downloaded = download_full_configuration_distribution(
                 program,
                 version,
@@ -11462,7 +11440,8 @@ def update_vendor_folder(vendor: str = "1c") -> str:
 
 def update_program_dir(settings: dict, program: str, vendor: str = "1c") -> Path:
     root = update_storage_root_dir(settings)
-    folder = root / _safe_filename(update_vendor_folder(vendor)) / _safe_filename(program)
+    from core.onec_products import storage_folder
+    folder = root / _safe_filename(update_vendor_folder(vendor)) / _safe_filename(storage_folder(program))
     if folder.resolve() != folder.absolute():
         raise ValueError("Ссылка в каталоге обновлений")
     return folder

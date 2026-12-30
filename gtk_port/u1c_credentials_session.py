@@ -306,42 +306,27 @@ def _store_base(
 
 
 
-def _lookup_its(window: Any) -> str:
-    stable = _stable_its_secret_id(window)
-
-    cached = str(
-        getattr(
-            window,
-            "_its_password_runtime_cache",
-            "",
-        )
-        or ""
-    )
-
-    if cached:
-        return cached
-
-    candidates = [
-        stable,
-        ITS_ACCOUNT,
-        "updater1c-linux:its-password",
-    ]
-
-    value = ""
-
-    for account in candidates:
+def read_its_secret() -> str:
+    """Читаем один секрет до запроса к порталу. Никаких попыток входа по очереди."""
+    for account in (_stable_its_secret_id(None), ITS_ACCOUNT, "updater1c-linux:its-password"):
         value = _secret_tool_lookup(account)
+        # Старые сборки сохраняли результат декодирования с потерей данных.
+        if value and "\ufffd" not in value:
+            return value
+    return ""
 
-        if value:
-            break
 
+def _lookup_its(window: Any) -> str:
+    cached = getattr(window, "_its_password_runtime_cache", "")
+    if cached and "\ufffd" not in cached:
+        return cached
+    if window.settings.get("its_secret_login", window.settings.get("its_login")) != window.settings.get("its_login"):
+        return ""
+    value = read_its_secret()
     if value:
         window._its_password_runtime_cache = value
         window.settings["its_password_saved"] = True
-
     return value
-
-
 
 
 def _store_its(
@@ -367,6 +352,7 @@ def _store_its(
 
     if stored:
         window.settings["its_password_saved"] = True
+        window.settings["its_secret_login"] = window.settings.get("its_login", "")
 
     return stored
 
@@ -586,7 +572,7 @@ def install(main_window_class: Any) -> None:
         result["password"] = password
         return result
 
-    def get_its_password_for_update(self):
+    def get_its_password_for_update(self, *, cached_only=False):
         try:
             typed = str(self.its_password_entry.get_text() or "")
             if typed:
@@ -595,6 +581,8 @@ def install(main_window_class: Any) -> None:
         except Exception:
             pass
 
+        if cached_only:
+            return getattr(self, "_its_password_runtime_cache", "")
         return _lookup_its(self)
 
     def save_its_settings_to_store(self):
@@ -609,6 +597,11 @@ def install(main_window_class: Any) -> None:
             else ""
         )
 
+        previous = str(self.settings.get("its_login") or "").strip()
+        if previous != login:
+            self._its_password_runtime_cache = ""
+            if previous and not typed_password:
+                self.settings["its_secret_login"] = self.settings.get("its_secret_login", previous)
         self.settings["its_login"] = login
 
         saved = True
@@ -632,8 +625,7 @@ def install(main_window_class: Any) -> None:
         _base_cache(self)
         self._its_password_runtime_cache = ""
 
-        # Load credentials on demand. A locked store at startup does not
-        # imply that saved credentials were deleted.
+        # Закрытая при запуске ключница не означает удаления записи.
         self._password_edited = False
 
     main_window_class.__init__ = patched_init

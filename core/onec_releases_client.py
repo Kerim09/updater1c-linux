@@ -1,7 +1,7 @@
 """Минимальный GTK-совместимый клиент каталога releases.1c.ru.
 
 Модуль намеренно не импортирует Qt и не зависит от ``main.py``. Он отвечает
-только за ticket-авторизацию, получение версий и списка файлов релиза.
+за авторизацию, получение версий и списка файлов релиза.
 Скачивание выполняется отдельным кодом GTK, который умеет проверять HTML,
 Content-Disposition, размер и временный ``.part``-файл.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import html
+from html.parser import HTMLParser
 import json
 import re
 from pathlib import Path
@@ -25,6 +26,60 @@ def _application_version() -> str:
     except Exception:
         pass
     return "unknown"
+
+
+class _LoginForm(HTMLParser):
+    """Принимаем только штатную форму входа, адрес отправки задан клиентом."""
+
+    def __init__(self):
+        super().__init__()
+        self.forms = []
+        self.fields = None
+        self.cancel = False
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "form":
+            self.fields = None
+            if (data.get("method", "").lower() == "post" and
+                    data.get("action") in ("/login", "https://login.1c.ru/login")):
+                self.fields = {}
+                self.forms.append(self.fields)
+        elif tag == "input" and self.fields is not None:
+            name = data.get("name")
+            if name in self.fields or name not in (
+                "username", "password", "execution", "_eventId", "inviteCode",
+                "inviteType", "geolocation", "submit", "rememberMe", "anotherComputer"
+            ):
+                self.cancel = True
+            if name in ("execution", "_eventId") and data.get("type") != "hidden":
+                self.cancel = True
+            if name == "password" and data.get("type") != "password":
+                self.cancel = True
+            self.fields[name] = data.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.fields = None
+
+    @classmethod
+    def read(cls, response, origin):
+        parsed = urlparse(response.url)
+        if (parsed.scheme != "https" or parsed.netloc != "login.1c.ru"
+                or parsed.path != "/login" or parsed.params or parsed.fragment
+                or parse_qs(parsed.query, keep_blank_values=True) != {
+                    "service": [f"https://{origin}/public/security_check"]}
+                or re.search(r"captcha|одноразов|двухфактор|one.time.password", response.text, re.I)):
+            return None
+        parser = cls()
+        parser.feed(response.text)
+        if parser.cancel or len(parser.forms) != 1:
+            return None
+        fields = parser.forms[0]
+        if (not fields.get("execution") or fields.get("_eventId") != "submit"
+                or "username" not in fields or "password" not in fields):
+            return None
+        return {k: fields[k] for k in ("execution", "_eventId")}
 
 
 class OneCReleasesClient:
@@ -62,13 +117,13 @@ class OneCReleasesClient:
         low = str(body or "").lower()
         return (
             "login.1c.ru/login" in final_url
-            or ("login.1c.ru" in final_url and "ticket/auth" not in final_url)
+            or urlparse(final_url).hostname == "login.1c.ru"
             or "login.1c.ru/login" in low
             or ("логин" in low and "пароль" in low and "releases.1c.ru" not in low)
         )
 
     def _auth(self):
-        # requests uses Latin-1 for tuples. The portal also accepts UTF-8.
+        # Для пары строк requests выбрал бы Latin-1.
         if (self.login + self.password).isascii():
             return (self.login, self.password)
         token = base64.b64encode(f"{self.login}:{self.password}".encode()).decode()
@@ -101,16 +156,16 @@ class OneCReleasesClient:
             ticket = data.get("ticket") or data.get("Ticket") or data.get("token")
         except (ValueError, AttributeError):
             ticket = None
-        if not ticket:
+        if not isinstance(ticket, str) or not ticket:
             raise RuntimeError("Сервис не выдал билет доступа к каталогу.")
         return str(ticket)
 
-    def _request(self, url, *, stream=False, auth=True):
+    def _request(self, url, *, stream=False):
         for _ in range(10):
             self._check_origin(url, ("releases.1c.ru", "login.1c.ru"))
             try:
                 response = self.session.get(
-                    url, auth=self._auth() if auth else None, timeout=90,
+                    url, timeout=90,
                     allow_redirects=False, stream=stream)
             except Exception as exc:
                 raise RuntimeError(f"Каталог 1С: {type(exc).__name__}") from None
@@ -121,49 +176,96 @@ class OneCReleasesClient:
             if not location:
                 raise RuntimeError("Пустой переход каталога")
             url = urljoin(url, location)
-            auth = False
         raise RuntimeError("Слишком много перенаправлений в каталоге")
 
-    def _activate_ticket(self, service_url: str) -> None:
-        self._check_origin(service_url)
-        ticket = self._get_ticket("releases.1c.ru")
-        response = self._request(self.LOGIN_URL + "/ticket/auth?" + urlencode({
-            "token": ticket, "service": service_url}), auth=False)
-        if response.status_code >= 400:
-            raise RuntimeError(f"ticket/auth: HTTP {response.status_code}")
-        self._authenticated = not self._is_login_page(response, response.text)
-        if not self._authenticated:
-            raise RuntimeError("Портал требует интерактивного входа.")
+    @staticmethod
+    def _check_status(response):
+        status = response.status_code
+        if status == 200:
+            return
+        response.close()
+        reason = {401: "требуется вход", 403: "доступ отклонён, проверьте права на продукт",
+                  404: "релиз не найден", 429: "ограничение частоты запросов"}.get(
+                      status, "сервис недоступен" if status >= 500 else "неожиданный ответ")
+        raise RuntimeError(f"Каталог 1С: HTTP {status}, {reason}")
 
-    def _ensure_auth(self) -> None:
+    def login_redirect(self, page, origin):
+        if not re.fullmatch(r"(?:releases|dl[0-9]+)\.1c\.ru", origin):
+            raise ValueError("Неизвестный узел 1С")
+        # Сам каталог выбирает службу входа. Логин и пароль отправляем один раз,
+        # только в проверенную форму login.1c.ru, без автоматического повтора POST.
+        fields = _LoginForm.read(page, origin)
+        page.close()
+        if not fields:
+            raise RuntimeError("Портал 1С требует интерактивного входа.")
+        fields.update(username=self.login, password=self.password)
+        try:
+            result = self.session.post(self.LOGIN_URL + "/login", data=fields,
+                                       timeout=45, allow_redirects=False)
+        except Exception as exc:
+            raise RuntimeError(f"Вход 1С: {type(exc).__name__}") from None
+        location = result.headers.get("Location", "")
+        status = result.status_code
+        result.close()
+        if status not in (302, 303) or not location:
+            raise RuntimeError(f"Вход 1С не подтверждён (HTTP {status}). Проверьте вход на портале.")
+        service = urljoin(self.LOGIN_URL, location)
+        self._check_origin(service, (origin,))
+        if urlparse(service).path != "/public/security_check":
+            raise RuntimeError("Портал 1С требует интерактивного входа.")
+        return service
+
+    def _sign_in(self, page):
+        response = self._request(self.login_redirect(page, "releases.1c.ru"))
+        self._check_status(response)
+        if self._is_login_page(response, response.text):
+            response.close()
+            raise RuntimeError("Сеанс каталога 1С не подтверждён.")
+        self._check_origin(response.url)
+        response.close()
+
+    def _ensure_auth(self):
         if self._authenticated:
             return
         self._require_credentials()
         if not re.fullmatch(r"[a-zA-Z0-9._-]+", self.project_nick):
             raise ValueError("Неверный код продукта")
-        target = self.BASE_URL + "/project/" + self.project_nick
-        probe = self._request(target)
-        if probe.status_code == 200 and not self._is_login_page(probe, probe.text):
-            self._authenticated = True
-        elif probe.status_code == 401 or self._is_login_page(probe, probe.text):
-            self._activate_ticket(target)
+        probe = self._request(self.BASE_URL + "/project/" + self.project_nick)
+        self._check_status(probe)
+        if self._is_login_page(probe, probe.text):
+            self._sign_in(probe)
         else:
-            raise RuntimeError(f"Каталог 1С: HTTP {probe.status_code}")
+            self._check_origin(probe.url)
+            probe.close()
+        self._authenticated = True
 
     def get(self, url: str, *, stream: bool = False):
         absolute = self._absolute(url)
         self._check_origin(absolute)
+        renew = self._authenticated
         self._ensure_auth()
-        response = self._request(absolute, stream=stream)
-        if response.status_code == 401 or self._is_login_page(response, "" if stream else response.text):
+        for attempt in range(2):
+            response = self._request(absolute, stream=stream)
+            if response.status_code != 401 and not self._is_login_page(
+                    response, "" if stream else response.text):
+                self._check_status(response)
+                self._check_origin(response.url)
+                return response
             response.close()
             self._authenticated = False
-            self._activate_ticket(self.BASE_URL + "/project/" + self.project_nick)
-            response = self._request(absolute, stream=stream)
-        if response.status_code >= 400 or self._is_login_page(response, "" if stream else response.text):
-            response.close()
-            raise RuntimeError(f"releases.1c.ru: HTTP {response.status_code}, проверьте доступ")
-        return response
+            if not renew or attempt:
+                raise RuntimeError("Сеанс 1С истёк. Требуется повторный вход.")
+            self._ensure_auth()
+
+    @staticmethod
+    def file_checksum(body):
+        text = html.unescape(re.sub(r"<[^>]*>", " ", body))
+        match = re.search(r"контрольная\s+сумма\s+SHA-?(512|256)\s*:\s*([0-9a-f]+)\b", text, re.I)
+        if match and len(match[2]) == int(match[1]) // 4:
+            return match[2].lower()
+        if re.search(r"контрольная\s+сумма", text, re.I):
+            raise RuntimeError("Не удалось определить официальную контрольную сумму")
+        return ""
 
     @staticmethod
     def _links(page_url: str, body: str) -> list[tuple[str, str]]:

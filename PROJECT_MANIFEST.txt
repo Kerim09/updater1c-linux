@@ -1,5 +1,5 @@
 Обновлятор 1С Linux
-Текущий релиз: 1.2.24-test.1
+Текущий релиз: 1.2.24-test.2
 Статус TEST
 
 Файлы исходного архива
@@ -31,6 +31,7 @@ RELEASE_NOTES_v1.2.20.md
 RELEASE_NOTES_v1.2.21.md
 RELEASE_NOTES_v1.2.22.md
 RELEASE_NOTES_v1.2.24-test.1.md
+RELEASE_NOTES_v1.2.24-test.2.md
 VERSION
 assets/updater1c-linux.svg
 assets/updater1c.png
@@ -38,6 +39,7 @@ core/__init__.py
 core/bases.py
 core/diagnostics.py
 core/onec_download_client.py
+core/onec_products.py
 core/onec_releases_client.py
 core/runtime.py
 core/settings.py
@@ -75,6 +77,7 @@ tests/test_onec_download_client.py
 tests/test_onec_releases_client.py
 tests/test_p0_p1_interface.py
 tests/test_platform_policy.py
+tests/test_portal_flow.py
 tests/test_release_1_2_12_gtk_plugins.py
 tests/test_release_1_2_13_batch_check.py
 tests/test_release_1_2_18_platform_resolver.py

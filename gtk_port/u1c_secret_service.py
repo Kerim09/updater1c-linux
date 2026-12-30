@@ -102,8 +102,7 @@ def _secretstorage_lookup(attribute_sets) -> str:
         collections = _collections()
     except Exception:
         return ""
-    # Search every collection: secrets can survive a desktop/provider switch in
-    # a non-default collection. A found session item is migrated by lookup().
+    # После смены рабочего стола запись может остаться в другой коллекции.
     for collection in collections:
         if not _unlock(collection):
             continue
@@ -118,7 +117,7 @@ def _secretstorage_lookup(attribute_sets) -> str:
                         continue
                     value = item.get_secret()
                     if isinstance(value, bytes):
-                        value = value.decode("utf-8", errors="replace")
+                        value = value.decode("utf-8")
                     value = str(value or "")
                     if value:
                         return value
@@ -173,9 +172,7 @@ def lookup(account: str, attributes=None, legacy_attributes: Iterable[dict] = ()
             if result is not None and result.returncode == 0 and result.stdout.rstrip("\n"):
                 value = result.stdout.rstrip("\n")
                 break
-    if value:
-        # Best-effort migration to the current provider/default collection.
-        store(account, value, "Обновлятор 1С Linux", attributes=sets[0], verify=False)
+    # Чтение не меняет ключницу, в том числе при смене провайдера.
     return value
 
 

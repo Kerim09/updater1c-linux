@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 
 class OneCDownloadSession:
@@ -31,7 +31,10 @@ class OneCDownloadSession:
 
     MAX_REDIRECTS = 10
 
-    def __init__(self, login: str, password: str, session=None):
+    def __init__(self, login: str, password: str, session=None, *, catalog=None):
+        self.catalog = catalog
+        if catalog is not None:
+            session = catalog.session
         if session is None:
             try:
                 import requests
@@ -122,19 +125,27 @@ class OneCDownloadSession:
         auth_header = self._authorization_header()
 
         trusted = True
+        origin = self._host(current_url)
+        submitted = False
         for redirect_no in range(self.MAX_REDIRECTS + 1):
             request_headers = {}
 
-            #
-            # Ключевой момент:
-            # ITS credentials никогда не уходят на внешний CDN.
-            #
-            trusted = trusted and self._is_1c_host(current_url)
-            if trusted:
-                request_headers["Authorization"] = auth_header
-
+            if self.catalog:
+                # Вход на файловый узел продолжает сеанс каталога. Пароль здесь
+                # не нужен. Не передаём cookies за пределы двух точных адресов.
+                parsed = urlparse(current_url)
+                if parsed.netloc == "login.1c.ru":
+                    if (parsed.path != "/login" or parse_qs(parsed.query, keep_blank_values=True)
+                            != {"service": [f"https://{origin}/public/security_check"]}):
+                        raise RuntimeError("Недопустимая служба входа для загрузки")
+                elif parsed.netloc != origin:
+                    raise RuntimeError("Неизвестный узел выдачи дистрибутива")
             else:
-                request_headers["Cookie"] = ""
+                trusted = trusted and self._is_1c_host(current_url)
+                if trusted:
+                    request_headers["Authorization"] = auth_header
+                else:
+                    request_headers["Cookie"] = ""
             try:
                 response = self.session.get(
                     current_url, headers=request_headers, timeout=timeout,
@@ -151,6 +162,13 @@ class OneCDownloadSession:
             )
 
             if status not in self.REDIRECT_STATUSES:
+                if self.catalog and parsed.netloc == "login.1c.ru":
+                    if submitted or status != 200 or "html" not in response.headers.get("Content-Type", "").lower():
+                        response.close()
+                        raise RuntimeError(f"Вход на файловый сервер не подтверждён (HTTP {status})")
+                    current_url = self.catalog.login_redirect(response, origin)
+                    submitted = True
+                    continue
                 return response
 
             location = str(
@@ -201,7 +219,7 @@ def _check_path(name):
 
 
 def validate_distribution(path, filename=None):
-    """Check container integrity before exposing a file to the updater."""
+    """Проверяем целостность контейнера до передачи обновлятору."""
     import tarfile
     import zipfile
     import stat
@@ -267,8 +285,51 @@ def validate_distribution(path, filename=None):
     raise RuntimeError("Неизвестный формат или неполный файл дистрибутива")
 
 
-def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None):
+def verify_update(path, item, *, transferred=False):
+    """У 1С size измеряет передачу, а hashSum принадлежит CFU внутри ZIP."""
     import hashlib
+    import zipfile
+
+    name = str(item.get("updateFileName") or item.get("fileName") or path.name)
+    kind = validate_distribution(path, name)
+    if transferred and item.get("size") is not None:
+        if not str(item["size"]).isdigit() or int(item["size"]) != path.stat().st_size:
+            raise RuntimeError("Размер обновления не совпал с данными сервиса 1С")
+    if transferred and str(item.get("updateFileFormat") or "").upper() == "ZIP" and kind != "zip":
+        raise RuntimeError("Сервис 1С ожидал ZIP-архив")
+
+    def verify(stream):
+        if not item.get("hashSum"):
+            return
+        try:
+            expected = base64.b64decode(item["hashSum"], validate=True)
+        except (TypeError, ValueError):
+            raise RuntimeError("Некорректная сумма hashSum от 1С") from None
+        # Формат поля hashSum задаёт 1С. Эта проверка не заменяет подпись.
+        if len(expected) != 16:
+            raise RuntimeError("Неизвестный формат hashSum от 1С")
+        digest = hashlib.md5(usedforsecurity=False)
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+        if digest.digest() != expected:
+            raise RuntimeError("Не совпадает контрольная сумма файла обновления 1С")
+
+    if kind == "zip":
+        with zipfile.ZipFile(path) as archive:
+            matches = [info for info in archive.infolist()
+                       if info.filename.replace("\\", "/").split("/")[-1] == name]
+            if len(matches) != 1:
+                raise RuntimeError("В архиве нет однозначного файла обновления")
+            with archive.open(matches[0]) as stream:
+                verify(stream)
+    else:
+        with path.open("rb") as stream:
+            verify(stream)
+
+
+def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None, update=None):
+    import hashlib
+    import shutil
     import os
     from pathlib import Path
     import tempfile
@@ -278,6 +339,19 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None):
     if dest.is_symlink() or dest.parent.resolve() != dest.parent.absolute():
         raise ValueError("Недопустимая ссылка в пути назначения")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if expected and not re.fullmatch(r"(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{128})", expected):
+        raise ValueError("Недопустимая контрольная сумма")
+    algorithm = "sha512" if len(expected) == 128 else "sha256"
+    if dest.exists():
+        if expected and dest.is_file():
+            digest = hashlib.new(algorithm)
+            with dest.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+            if digest.hexdigest() == expected.lower():
+                validate_distribution(dest)
+                return dest
+        raise FileExistsError("Файл уже существует, совпадение не подтверждено")
     for attempt in range(2):
         response = temp = None
         try:
@@ -294,7 +368,9 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None):
             if "html" in headers.get("Content-Type", "").lower():
                 raise RuntimeError("Вместо файла получена страница авторизации")
             length = int(headers.get("Content-Length", 0)) if not headers.get("Content-Encoding") else 0
-            digest = hashlib.sha256()
+            if length < 0 or length > shutil.disk_usage(dest.parent).free:
+                raise RuntimeError("Недостаточно места для скачивания файла")
+            digest = hashlib.new(algorithm)
             size = 0
             with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as out:
                 temp = Path(out.name)
@@ -313,12 +389,20 @@ def save_verified(fetch, dest, *, expected="", cancelled=None, progress=None):
                     raise RuntimeError("Обрыв передачи файла")
                 continue
             if expected and digest.hexdigest() != expected.lower():
-                raise RuntimeError("Не совпадает SHA-256 дистрибутива")
-            validate_distribution(temp, dest.name)
+                raise RuntimeError(f"Не совпадает SHA-{digest.digest_size * 8} дистрибутива")
+            if update is not None:
+                verify_update(temp, update, transferred=True)
+            else:
+                validate_distribution(temp, dest.name)
             if cancelled and cancelled():
                 raise RuntimeError("Загрузка отменена")
-            os.replace(temp, dest)
-            temp = None
+            # Публикуем только готовый файл. Жёсткая ссылка не заменит
+            # пользовательский файл, созданный параллельно во время передачи.
+            with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".verified-") as folder:
+                ready = Path(folder) / dest.name
+                os.replace(temp, ready)
+                temp = None
+                os.link(ready, dest)
             return dest
         except (TimeoutError, ConnectionError) as error:
             if attempt:

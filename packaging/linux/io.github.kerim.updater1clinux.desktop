@@ -7,5 +7,5 @@ Exec=/usr/local/bin/updater1c-linux
 Icon=updater1c-linux
 Terminal=false
 StartupWMClass=updater1c-linux
-Categories=Office;Utility;
+Categories=Office;
 StartupNotify=true

@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"
 exec /usr/bin/python3 -I - <<'PY'
-"""Reproducible archives. Only Git objects of a single commit enter either output."""
+"""Для обоих архивов используются только объекты одного коммита."""
 import ast
 import gzip
 import hashlib
@@ -48,6 +48,10 @@ for name in (".backups", ".backups/temp", "dist"):
     if info.st_uid != os.getuid() or (name == ".backups" and info.st_mode & 0o077):
         raise SystemExit("Проверьте владельца и права " + name)
 work = base / ".backups/temp"
+manifest = read("PROJECT_MANIFEST.txt").decode().splitlines()
+if ("Текущий релиз: " + version not in manifest or notes not in manifest
+        or sorted(manifest[5:]) != sorted(files)):
+    raise SystemExit("Сверьте состав проекта и версию в PROJECT_MANIFEST.txt")
 source = {}
 with tarfile.open(fileobj=io.BytesIO(git("archive", "--format=tar", commit))) as archive:
     for item in archive:
@@ -57,7 +61,7 @@ with tarfile.open(fileobj=io.BytesIO(git("archive", "--format=tar", commit))) as
         if not item.isfile() or any(part in path.split("/") for part in
                (".backups", "dist", "__pycache__", "venv", "backups")):
             raise ValueError("Недопустимый объект " + path)
-        if re.search(r"(?i)(?:\.bak|\.backup|\.before|\.orig|~$|\.pyc$|\.log$|\.v8i$|\.1cd$|\.cfu?$|\.dt$|\.zip$|\.run$)", path):
+        if re.search(r"(?i)(?:\.old(?:[.-]|$)|\.copy(?:[.-]|$)|\.bak|\.backup|\.before|\.orig|~$|\.pyc$|\.log$|\.v8i$|\.1cd$|\.cfu?$|\.dt$|\.zip$|\.run$)", path):
             raise ValueError("Не публикуется " + path)
         blob = archive.extractfile(item).read()
         if path.endswith(".py"):
