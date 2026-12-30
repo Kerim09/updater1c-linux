@@ -3859,7 +3859,6 @@ def unpack_platform_archive(archive: Path, unpack_dir: Path, log_func=None):
 
 class PlatformDownloadDialog(Gtk.Dialog):
     def __init__(self, parent):
-        self.cancel_requested = False
         super().__init__(
             title="Скачать платформу 1с — Обновлятор 1C Linux",
             transient_for=parent,
@@ -3868,6 +3867,9 @@ class PlatformDownloadDialog(Gtk.Dialog):
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
         self.add_button("Скачать", Gtk.ResponseType.OK)
 
+        self._cancel = threading.Event()
+        self._closed = False
+        self.connect("destroy", self._on_destroy)
         self.selected_branch = ""
         self.selected_version = ""
         self.available_meta = {}
@@ -4180,17 +4182,25 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
 
 
+    def _on_destroy(self, *_):
+        # Диалог закрывается сразу после запуска очереди. Запросы метаданных
+        # теряют актуальность, сама очередь продолжает работать в отчёте.
+        self._closed = True
+        self._version_request = self._file_request = None
+
     def request_cancel_download(self, *_):
-        self.cancel_requested = True
+        self._cancel.set()
         try:
             self.set_download_progress(0, "Отмена...")
         except Exception:
             pass
 
     def is_download_cancelled(self):
-        return bool(getattr(self, "cancel_requested", False))
+        return self._cancel.is_set()
 
     def set_download_progress(self, percent, text=""):
+        if self._closed:
+            return
         try:
             value = max(0, min(100, int(percent or 0)))
             self.download_progress.set_fraction(value / 100)
@@ -4207,7 +4217,6 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
 
     def on_download_queue(self):
-        self.cancel_requested = False
         items = self.get_queue_items()
         if not items:
             return
@@ -4263,6 +4272,21 @@ class PlatformDownloadDialog(Gtk.Dialog):
             except Exception:
                 pass
 
+        if parent is not None and getattr(parent, "_platform_download_cancel", None) is not None:
+            log("Скачивание платформы уже выполняется.")
+            return
+        self._cancel = cancel = threading.Event()
+        if parent is not None:
+            parent._platform_download_cancel = cancel
+
+        def stopped():
+            if not cancel.is_set():
+                return False
+            log("Скачивание платформы отменено пользователем.")
+            progress(0, 0, 0, "Отменено")
+            op(action="Скачивание платформы", status="отменено")
+            return True
+
         def work():
             import datetime
 
@@ -4279,7 +4303,11 @@ class PlatformDownloadDialog(Gtk.Dialog):
                 started=started,
             )
 
+            if stopped():
+                return
             password = read_password()
+            if stopped():
+                return
             log("=== Скачивание платформы 1С ===")
             log(f"Элементов в очереди: {len(items)}")
             log(f"Каталог скачивания: {dest_dir}")
@@ -4304,7 +4332,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                 title = item.get("title") or "-"
                 version = item.get("version") or extract_release_from_any(title) or ""
 
-                if self.is_download_cancelled():
+                if cancel.is_set():
                     log("Операция отменена пользователем.")
                     progress(0, 0, 0, "Отменено")
                     op(action="Скачивание платформы", status="отменено")
@@ -4331,15 +4359,15 @@ class PlatformDownloadDialog(Gtk.Dialog):
                         password,
                         log,
                         progress_func=progress,
-                        cancel_checker=self.is_download_cancelled,
+                        cancel_checker=cancel.is_set,
                     )
 
-                    if archive:
-                        log("Скачивание завершено.")
-
                 except Exception as e:
-                    log(f"releases.1c.ru/version_file не сработал: {type(e).__name__}: {e}")
+                    if not cancel.is_set():
+                        log(f"Ошибка загрузки с портала 1С ({type(e).__name__}).")
 
+                if stopped():
+                    return
                 if archive is None:
                     failed = True
                     log(f"ОШИБКА: не удалось скачать элемент: {title}")
@@ -4347,6 +4375,7 @@ class PlatformDownloadDialog(Gtk.Dialog):
                     op(action="Скачивание", status="ошибка")
                     continue
 
+                log("Скачивание завершено.")
                 op(action="Файл скачан", status="скачан")
 
                 if unpack and archive:
@@ -4385,14 +4414,34 @@ class PlatformDownloadDialog(Gtk.Dialog):
 
                 progress(100, 0, 0, "Готово")
 
-            if failed or self.is_download_cancelled():
-                op(action="Скачивание платформы", status="отменено" if self.is_download_cancelled() else "завершено с ошибками")
+            if failed or cancel.is_set():
+                op(action="Скачивание платформы", status="отменено" if cancel.is_set() else "завершено с ошибками")
                 return
             log("Скачивание платформы: завершено")
             log(f"Папка с файлами платформы: {dest_dir}")
             op(step="Завершено", action="Скачивание платформы", status="готово")
 
-        threading.Thread(target=work, daemon=True).start()
+        def finish():
+            if parent is not None and parent._platform_download_cancel is cancel:
+                parent._platform_download_cancel = None
+            return False
+
+        def run():
+            try:
+                work()
+            except Exception as error:
+                if not stopped():
+                    log(f"Ошибка скачивания платформы ({type(error).__name__}).")
+                    op(action="Скачивание платформы", status="ошибка")
+            finally:
+                GLib.idle_add(finish)
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            finish()
+            op(action="Скачивание платформы", status="ошибка")
+
 
     def on_open_download_dir(self, *_):
         path = Path(self.download_dir.get_text()).expanduser()
@@ -4474,6 +4523,7 @@ class MainWindow(Gtk.Window):
         self._settings_widgets = {}
         self._active_process = None
         self._active_process_lock = threading.RLock()
+        self._platform_download_cancel = None
         self._operation_cancel_requested = False
         self._operation_state = "idle"
 
@@ -10754,6 +10804,12 @@ class MainWindow(Gtk.Window):
             self._append_log(f"Не удалось открыть текущий лог: {type(error).__name__}: {error}")
 
     def on_cancel_operation_real(self, *_):
+        # Не посылаем сигнал процессу 1С, если отменяется сетевая операция.
+        download = getattr(self, "_platform_download_cancel", None)
+        if download is not None:
+            download.set()
+            self._append_log("Запрошена отмена скачивания платформы.")
+            return
         with self._active_process_lock:
             process = self._active_process
             self._operation_cancel_requested = True

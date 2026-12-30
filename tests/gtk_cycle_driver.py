@@ -125,5 +125,55 @@ if i == 10:
         menus[0].destroy()
     check_launch(lambda: w.base_tree.row_activated(
         Gtk.TreePath.new_from_string('0:0:0'), w.base_tree.get_column(1)), 'ENTERPRISE')
+    # Закрытие диалога не должно разрывать связь кнопки отчёта с очередью.
+    from unittest.mock import Mock
+    import threading
+    import time
+    import secrets
+    import updater1c_gtk as app
+
+    def until(condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            flush()
+            time.sleep(0.01)
+        assert condition()
+
+    def choose(dialog):
+        dialog.download_dir.set_text(str(home))
+        return Gtk.ResponseType.OK
+
+    def transfer(*args, cancel_checker, **kwargs):
+        assert threading.current_thread() is not threading.main_thread()
+        started.set()
+        resume.wait(4)
+        observed.append(cancel_checker())
+        return None
+
+    for attempt in range(2):
+        started = threading.Event()
+        resume = threading.Event()
+        observed, states = [], []
+        other_process = Mock()
+        other_process.poll.return_value = 0
+        with patch.dict(w.settings, its_login="synthetic"), \
+                patch.object(w, '_active_process', other_process), \
+                patch.object(app.PlatformDownloadDialog, "run", choose), \
+                patch.object(app.PlatformDownloadDialog, "get_queue_items", return_value=[{}]), \
+                patch.object(app, "_password_reader", lambda _: lambda: secrets.token_hex(12)), \
+                patch.object(app, "download_by_releases_version_file", transfer), \
+                patch.object(w, "set_current_operation", lambda **kw: states.append(kw.get("status"))):
+            w.on_download_platform()
+            until(started.is_set)
+            try:
+                assert not w._platform_download_cancel.is_set()
+                w.on_cancel_operation_real()
+            finally:
+                resume.set()
+            until(lambda: w._platform_download_cancel is None)
+            assert observed == [True]
+            assert states[-1] == 'отменено' and 'ошибка' not in states
+            other_process.poll.assert_not_called()
+
 GLib.idle_add(w.close)
 Gtk.main()
