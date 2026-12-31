@@ -1,6 +1,6 @@
 Обновлятор 1С Linux
-Текущий релиз: 1.2.26
-Статус RELEASE
+Текущий релиз: 1.2.27-test.1
+Статус TEST
 
 Файлы исходного архива
 .gitattributes
@@ -39,8 +39,8 @@ RELEASE_NOTES_v1.2.25.md
 RELEASE_NOTES_v1.2.26-rc.1.md
 RELEASE_NOTES_v1.2.26-test.1.md
 RELEASE_NOTES_v1.2.26.md
+RELEASE_NOTES_v1.2.27-test.1.md
 VERSION
-assets/updater1c-linux.svg
 assets/updater1c.png
 core/__init__.py
 core/bases.py
@@ -65,6 +65,7 @@ gtk_port/updater1c_ops_ui_bridge.py
 gtk_port/updater1c_restore_plugin.py
 gtk_port/updater1c_update_chain_patch.py
 make_updater1c_gtk_installer.sh
+packaging/linux/installer_gui.py
 packaging/linux/io.github.kerim.updater1clinux.desktop
 packaging/linux/io.github.kerim1c.updater1clinux.desktop
 packaging/linux/io.github.kerim1c.updater1clinux.gtk.desktop

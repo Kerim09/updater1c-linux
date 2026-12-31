@@ -4566,6 +4566,7 @@ class MainWindow(Gtk.Window):
         try:
             icon_path = get_updater_app_icon_path()
             if icon_path:
+                Gtk.Window.set_default_icon_from_file(icon_path)
                 self.set_icon_from_file(icon_path)
         except Exception:
             pass

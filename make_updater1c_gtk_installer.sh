@@ -115,24 +115,66 @@ for path, (blob, mode) in source.items():
         payload[app+path] = blob, 0o644
 for name in ("VERSION", "README.md", notes):
     payload[app+name] = read(name), 0o644
-for name in ("updater1c.png", "updater1c-linux.svg"):
-    payload[app+name] = read("assets/"+name), 0o644
+import shlex
+from gi.repository import GdkPixbuf
+original = read("assets/updater1c.png")
+if hashlib.sha256(original).hexdigest() != "eaab4f3e0c421305dc0c9689158ce6392e764fea4f8c1d7f36e27890d0a52348":
+    raise ValueError("Изменён утверждённый оригинал иконки")
+payload[app+"updater1c.png"] = original, 0o644
 payload["usr/local/bin/updater1c-linux"] = read("packaging/linux/updater1c-linux"), 0o755
 payload["usr/share/applications/"+desktop] = read("packaging/linux/"+desktop), 0o644
-payload["usr/share/icons/hicolor/256x256/apps/updater1c-linux.png"] = read("assets/updater1c.png"), 0o644
+loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+loader.write(original)
+loader.close()
+for n in (16, 24, 32, 48, 64, 128, 256, 512):
+    pix = loader.get_pixbuf().scale_simple(n, n, GdkPixbuf.InterpType.HYPER)
+    payload[f"usr/share/icons/hicolor/{n}x{n}/apps/updater1c-linux.png"] = pix.save_to_bufferv("png", [], [])[1], 0o644
 packed = make_archive(payload)
 digest = hashlib.sha256(packed).hexdigest()
-header = f'''#!/usr/bin/env bash
+worker = read("packaging/linux/runtime_transaction.py").decode()
+entry = worker + "\nelevated(" + repr(digest) + ")"
+code = (worker + f"\nDIGEST={digest!r}\nWORKER={entry!r}\n"
+        + read("packaging/linux/installer_gui.py").decode() + "\nsys.argv.pop(0)\nmain()")
+header = f'''#!/bin/bash
 # Updater1C Linux {version}
 set -eu
-exec /usr/bin/python3 -I -B - "$0" {digest} "$@" <<'INSTALL_PY'
-{read("packaging/linux/runtime_transaction.py").decode()}
-main()
-INSTALL_PY
+test -x /usr/bin/python3 || {{ echo 'Установите пакет python3 или используйте пакет DEB.' >&2; exit 1; }}
+exec /usr/bin/python3 -IBc {shlex.quote(code)} "$0" "$@"
 __PAYLOAD_BELOW__
 '''.encode()
 subprocess.run(["bash", "-n"], input=header, check=True)
-for name, data, mode in ((project+".run", header + packed, 0o755),
+run = header + packed
+deb_version = version.replace("-", "~", 1)
+with tempfile.TemporaryDirectory(dir=work) as tmp:
+    stage = Path(tmp)/"pkg"
+    def put(name, data, mode=0o755):
+        dest = stage/name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        dest.chmod(mode)
+    setup = "/usr/lib/updater1c-linux/setup.run"
+    put(setup[1:], run)
+    put("DEBIAN/control", f"""Package: updater1c-linux
+Version: {deb_version}
+Architecture: all
+Maintainer: Updater1C Linux <Kerim09@users.noreply.github.com>
+Section: utils
+Priority: optional
+Depends: bash, python3 (>= 3.10), python3-gi, gir1.2-gtk-3.0, python3-requests, python3-secretstorage
+Description: Обновлятор 1С Linux
+ Управление информационными базами и обновлениями 1С.
+""".encode(), 0o644)
+    for script, action, args in (("postinst","configure",""), ("prerm","remove"," --remove")):
+        put("DEBIAN/"+script, f'#!/bin/sh\nset -eu\nif [ "$1" = {action} ]; then {setup}{args}; fi\n'.encode())
+    for folder in (stage, *stage.rglob("*")):
+        if folder.is_dir():
+            folder.chmod(0o755)
+    target = Path(tmp)/"package.deb"
+    subprocess.run(["dpkg-deb","--root-owner-group","--build",str(stage),str(target)], check=True,
+                   env=dict(os.environ, SOURCE_DATE_EPOCH=git("show","-s","--format=%ct",commit).decode().strip()))
+    deb = target.read_bytes()
+for name, data, mode in ((project+".run", run, 0o755),
+                         (f"updater1c-linux_{version}_all.deb", deb, 0o644),
                          (project+"-source.tar.gz", make_archive(source), 0o644)):
     store(name, data, mode)
     sha = hashlib.sha256(data).hexdigest()
