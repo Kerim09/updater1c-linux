@@ -9,4 +9,4 @@ Terminal=false
 StartupWMClass=updater1c-linux
 Categories=Office;
 StartupNotify=true
-X-Updater1C-Version=1.2.27-test.1
+X-Updater1C-Version=1.2.27-rc.1

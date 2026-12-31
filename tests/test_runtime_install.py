@@ -84,3 +84,72 @@ class Transaction(unittest.TestCase):
         installer.transact(self.root, self.project, self.files, restore=snap)
         self.assertEqual(extra.read_text(), "external")
         self.assertFalse(self.app.exists())
+
+    def test_system_backup_only_on_change(self):
+        store = self.root / "var/backups/updater1c-linux"
+        self.assertEqual(installer.transact(self.root, None, self.files), "")
+        self.assertFalse(list(store.iterdir()))
+        self.assertEqual(store.stat().st_mode & 0o777, 0o700)
+        other = dict(self.files)
+        other[installer.APP+"VERSION"] = b"1.2.27", 0o644
+        point = installer.transact(self.root, None, other)
+        self.assertTrue(point)
+        self.assertFalse(installer.transact(self.root, None, other))
+        installer.transact(self.root, None, other, point)
+        self.assertEqual((self.app/"VERSION").read_bytes(), self.files[installer.APP+"VERSION"][0])
+        self.assertEqual(point, installer.transact(self.root, None, other))
+        self.assertEqual(len(list(store.iterdir())), 1)
+
+    def test_interrupt_and_no_space(self):
+        from types import SimpleNamespace
+        with patch("shutil.disk_usage", return_value=SimpleNamespace(free=1)), self.assertRaises(OSError):
+            installer.transact(self.root, None, self.files)
+        self.assertFalse(self.app.exists())
+
+        def stop():
+            raise InterruptedError()
+        with self.assertRaises(InterruptedError):
+            installer.transact(self.root, None, self.files, check=stop)
+        self.assertFalse(self.app.exists())
+
+    def test_system_storage_symlink(self):
+        (self.root/"var").symlink_to(self.project)
+        with self.assertRaises(OSError):
+            installer.transact(self.root, None, self.files)
+        self.assertFalse(self.app.exists())
+
+    def test_payload_damage(self):
+        with self.assertRaisesRegex(ValueError, "Повреждён"):
+            installer.load_payload(b"bad", "0"*64)
+
+    def test_icon(self):
+        icon = Path(__file__).resolve().parents[1]/"assets/updater1c.png"
+        self.assertEqual(installer.sha(icon.read_bytes()),
+                         "eaab4f3e0c421305dc0c9689158ce6392e764fea4f8c1d7f36e27890d0a52348")
+
+    def test_semver(self):
+        versions = ["1.2.9", "1.2.27-test.10", "1.2.27-rc.1", "1.2.27", "1.2.100"]
+        self.assertEqual(sorted(reversed(versions), key=installer.version_key), versions)
+
+    def test_unprivileged_and_cancel(self):
+        import subprocess
+        import installer_gui as ui
+        with patch.object(installer, "load_payload", return_value=self.files), \
+                patch.object(sys, "argv", ["test.run"]), patch("os.geteuid", return_value=1000), \
+                self.assertRaises(PermissionError):
+            installer.install(b"", "")
+        with patch.dict(vars(ui), dict(Path=Path, PYTHON=installer.PYTHON, sys=sys,
+                                      WORKER="test", subprocess=subprocess)), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([],126)), \
+                self.assertRaisesRegex(RuntimeError, "Авторизация отменена"):
+            ui.execute(b"test", True)
+
+    def test_downgrade_and_changed_file(self):
+        installer.transact(self.root, None, self.files)
+        with self.assertRaisesRegex(ValueError, "новая версия"):
+            installer.transact(self.root, None, self.files, target_version="1.2.7")
+        (self.app/"core/demo.py").write_text("local")
+        with self.assertRaisesRegex(ValueError, "изменён"):
+            installer.transact(self.root, None, self.files, remove=True, target_version="1.2.27")
+        self.assertEqual((self.app/"core/demo.py").read_text(), "local")

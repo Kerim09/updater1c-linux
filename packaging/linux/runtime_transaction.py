@@ -194,8 +194,7 @@ def directory_fd(storage, session):
         os.close(fd)
 
 
-def transact(root, project, files, restore=None, *, remove=False, check=None):
-    import shutil
+def transact(root, project, files, restore=None, *, remove=False, check=None, target_version=None):
     area = ".backups/runtime" if project else "var/backups/updater1c-linux"
     desired = {key: (dict(uid=os.geteuid(), gid=os.getegid(), mode=mode, sha=sha(data)), data)
                for key, (data, mode) in files.items()}
@@ -213,6 +212,13 @@ def transact(root, project, files, restore=None, *, remove=False, check=None):
         version = (old_version[1] or files[APP + "VERSION"][0]).decode().strip()
         if not re.fullmatch(r"[a-zA-Z0-9.+-]{1,60}", version):
             raise ValueError("Неверная версия")
+        if target_version and not restore and old_version[1] and version_key(version) > version_key(target_version):
+            raise ValueError("Установлена более новая версия. Для возврата используйте --rollback.")
+        if remove and target_version:
+            for name, (data, _) in files.items():
+                meta, actual = current[name]
+                if meta and actual != data:
+                    raise ValueError("Файл изменён. Проверьте установку перед удалением " + name)
         if restore and not re.fullmatch(r"[a-zA-Z0-9.+-]+-[a-f0-9]{16}", restore):
             raise ValueError("Укажите имя контрольной точки")
         if remove:
@@ -328,6 +334,7 @@ def project_for_install(explicit):
             try:
                 with directory(base, ".git"), directory(base, ".backups/runtime") as fd:
                     if any(re.fullmatch(r"1\.[0-9.]+-\d{8}-\d{6}-[a-f0-9]{16}", n)
+                           and stat.S_ISDIR(os.stat(n, dir_fd=fd, follow_symlinks=False).st_mode)
                            and os.stat(n, dir_fd=fd, follow_symlinks=False).st_uid == 0
                            for n in os.listdir(fd)):
                         break
@@ -381,14 +388,6 @@ def install(data, digest, packaged=False):
         if status.stdout not in (b"", b"not-installed", b"config-files"):
             raise ValueError("Установлен пакет DEB. Обновляйте или удаляйте его через менеджер пакетов.")
     new = files[APP+"VERSION"][0].decode().strip()
-    old = current_version()
-    if old and not args.rollback and version_key(old) > version_key(new):
-        raise ValueError("Установлена более новая версия. Для возврата используйте --rollback.")
-    if args.remove:
-        for name, (data, _) in files.items():
-            meta, actual = snapshot(Path("/"), name)
-            if meta and actual != data:
-                raise ValueError("Файл изменён. Проверьте установку перед удалением " + name)
     if not args.remove and not args.rollback and not dependencies():
         subprocess.run(["/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends",
                         "install", *DEPENDENCIES], env=ENV, check=True)
@@ -407,7 +406,7 @@ def install(data, digest, packaged=False):
             if name.endswith(".py"):
                 compile(blob, name, "exec")
     project = project_for_install(args.project_dir)
-    point = transact(Path("/"), project, files, args.rollback, remove=args.remove, check=check)
+    point = transact(Path("/"), project, files, args.rollback, remove=args.remove, check=check, target_version=new)
     for cmd in (["/usr/bin/gtk-update-icon-cache", "-qtf", "/usr/share/icons/hicolor"],
                 ["/usr/bin/update-desktop-database", "/usr/share/applications"]):
         if Path(cmd[0]).is_file():

@@ -4467,6 +4467,7 @@ def get_updater_app_icon_path():
     from pathlib import Path
 
     candidates = [
+        Path(__file__).resolve().parents[1] / "updater1c.png",
         Path(__file__).resolve().parents[1] / "assets" / "updater1c.png",
         Path("/opt/updater1c-linux/icons/updater1c-linux.png"),
         Path(__file__).resolve().parents[1] / "icons" / "updater1c-linux.png",

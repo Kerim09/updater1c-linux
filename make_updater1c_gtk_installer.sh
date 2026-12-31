@@ -116,6 +116,8 @@ for path, (blob, mode) in source.items():
 for name in ("VERSION", "README.md", notes):
     payload[app+name] = read(name), 0o644
 import shlex
+import gi
+gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf
 original = read("assets/updater1c.png")
 if hashlib.sha256(original).hexdigest() != "eaab4f3e0c421305dc0c9689158ce6392e764fea4f8c1d7f36e27890d0a52348":
